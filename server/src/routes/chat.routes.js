@@ -15,6 +15,11 @@ import {
   normalizeUsageMetadata,
   recordTurnTokenUsage,
 } from "../utils/tokens.js";
+import {
+  buildModelContext,
+  shouldRefreshSummary,
+  summarizeMessages,
+} from "../services/context.service.js";
 
 const router = Router();
 
@@ -27,21 +32,26 @@ export const MAX_PROMPT_LENGTH = 16000;
  *   Executes a single non-streaming user -> assistant turn inside an owned
  *   conversation:
  *     1. Verifies the conversation exists AND belongs to `userId`.
- *     2. Loads prior completed messages in chronological order as context
- *        (summarization & token budgeting arrive in Phase 4).
+ *     2. Loads prior completed messages in chronological order and builds
+ *        bounded context via `buildModelContext({ conversation, messages: history,
+ *        maxMessages: env.contextWindowMessages, currentPrompt: prompt,
+ *        baseSystemInstruction: env.contextSystemPrompt })` (Phase 5).
  *     3. Persists the incoming `"user"` message (`status: "completed"`).
- *     4. Calls `generateAssistantReply({ prompt, history, timeoutMs: env.geminiTimeoutMs })`.
+ *     4. Calls `generateAssistantReply({ prompt, contents: modelContext.contents,
+ *        systemInstruction: modelContext.systemInstruction, timeoutMs: env.geminiTimeoutMs })`.
  *     5. On success: persists the `"assistant"` message (`status: "completed"`),
  *        normalizes `reply.rawUsage` via `normalizeUsageMetadata()`, atomically
- *        persists token usage via `recordTurnTokenUsage()` (updating
- *        `assistantMessage.tokenCount`, `conversation.totalTokens`, and
- *        `user.tokenUsage`), updates `conversation.lastMessageAt`, and returns
- *        `{ ok: true, userMessage, assistantMessage, conversation, user }`.
+ *        persists token usage via `recordTurnTokenUsage()`, updates
+ *        `conversation.lastMessageAt`, optionally refreshes `conversation.summary`
+ *        & `conversation.summarizedUpToMessageId` inside a non-fatal try/catch
+ *        when `shouldRefreshSummary(...)` is `true`, and returns
+ *        `{ ok: true, userMessage, assistantMessage, conversation, user, contextMeta }`.
  *     6. On Gemini failure: classifies the error via `classifyGeminiError(err)`,
  *        persists an `"assistant"` message with `status: "failed"` and the safe
  *        error message (never raw SDK errors/stack traces), updates
- *        `conversation.lastMessageAt` (does NOT increment token counters), and
- *        returns `{ ok: false, error, userMessage, assistantMessage, conversation }`.
+ *        `conversation.lastMessageAt` (does NOT increment token counters or
+ *        mutate `conversation.summary`), and returns
+ *        `{ ok: false, error, userMessage, assistantMessage, conversation, contextMeta }`.
  *
  * Docs:
  *   - Mongoose queries & updates: https://mongoosejs.com/docs/queries.html
@@ -58,14 +68,28 @@ export const MAX_PROMPT_LENGTH = 16000;
  *       userMessage: import("mongoose").Document,
  *       assistantMessage: import("mongoose").Document,
  *       conversation: import("mongoose").Document,
- *       user: import("mongoose").Document | null
+ *       user: import("mongoose").Document | null,
+ *       contextMeta?: {
+ *         windowSize: number,
+ *         includedMessageCount: number,
+ *         totalCompletedCount: number,
+ *         isWindowed: boolean,
+ *         hasSummary: boolean
+ *       }
  *     }
  *   | {
  *       ok: false,
  *       error: { status: number, code: string, message: string, retryable: boolean },
  *       userMessage: import("mongoose").Document,
  *       assistantMessage: import("mongoose").Document,
- *       conversation: import("mongoose").Document
+ *       conversation: import("mongoose").Document,
+ *       contextMeta?: {
+ *         windowSize: number,
+ *         includedMessageCount: number,
+ *         totalCompletedCount: number,
+ *         isWindowed: boolean,
+ *         hasSummary: boolean
+ *       }
  *     }
  * >}
  *   - Returns `null` if the conversation does not exist or is owned by another user.
@@ -113,18 +137,34 @@ export async function handleChatTurn({ userId, conversationId, prompt }) {
   //        content: prompt,
   //        status: "completed",
   //      });
-  //   4. Try calling `generateAssistantReply({ prompt, history, timeoutMs: env.geminiTimeoutMs })`:
+  //   4. Build bounded context (Phase 5):
+  //      const modelContext = buildModelContext({
+  //        conversation,
+  //        messages: history,
+  //        maxMessages: env.contextWindowMessages,
+  //        currentPrompt: prompt,
+  //        currentUserMessageId: userMessage._id.toString(),
+  //        baseSystemInstruction: env.contextSystemPrompt,
+  //      });
+  //   5. Try calling `generateAssistantReply({ prompt, contents: modelContext.contents, systemInstruction: modelContext.systemInstruction, timeoutMs: env.geminiTimeoutMs })`:
   //      - On success:
   //        a. Create assistant Message (`status: "completed"`, `content: reply.text`).
   //        b. Normalize usage: `const usage = normalizeUsageMetadata(reply.rawUsage);`
   //        c. Atomically persist usage:
   //           `const tracked = await recordTurnTokenUsage({ userId, conversationId: conversation._id, assistantMessageId: assistantMessage._id, usage });`
-  //        d. Update `lastMessageAt` on the conversation (e.g., `Conversation.findOneAndUpdate({ _id: conversation._id, userId }, { $set: { lastMessageAt: new Date() } }, { returnDocument: "after" })`).
-  //        e. Return `{ ok: true, userMessage, assistantMessage: tracked.assistantMessage ?? assistantMessage, conversation: updatedConversation ?? tracked.conversation ?? conversation, user: tracked.user ?? null }`.
+  //        d. Update `lastMessageAt` on the conversation.
+  //        e. Optional rolling summary refresh (non-fatal try/catch):
+  //           Compute `allCompleted = [...history, userMessage, assistantMessage]` and
+  //           `summarizedCount` (index + 1 of `conversation.summarizedUpToMessageId` in `allCompleted`, or `0`).
+  //           If `shouldRefreshSummary({ messageCount: allCompleted.length, summarizedCount, maxMessages: env.contextWindowMessages, triggerThreshold: env.contextSummaryTriggerMessages })`,
+  //           slice the overflow `allCompleted.slice(summarizedCount, allCompleted.length - env.contextWindowMessages)`,
+  //           call `summarizeMessages({ existingSummary: conversation.summary, messagesToSummarize: overflow })`,
+  //           and persist `summary` + `summarizedUpToMessageId` on the conversation.
+  //        f. Return `{ ok: true, userMessage, assistantMessage, conversation, user, contextMeta }`.
   //      - On catch (err): log server-side (`console.error(...)`), classify via
   //        `const error = classifyGeminiError(err);`, create assistant Message
   //        (`status: "failed"`, `content: error.message`), update `conversation.lastMessageAt`,
-  //        return `{ ok: false, error, userMessage, assistantMessage, conversation }`.
+  //        return `{ ok: false, error, userMessage, assistantMessage, conversation, contextMeta }`.
   void Conversation;
   void Message;
   void env;
@@ -132,6 +172,9 @@ export async function handleChatTurn({ userId, conversationId, prompt }) {
   void classifyGeminiError;
   void normalizeUsageMetadata;
   void recordTurnTokenUsage;
+  void buildModelContext;
+  void shouldRefreshSummary;
+  void summarizeMessages;
   void userId;
   void conversationId;
   void prompt;
@@ -187,6 +230,7 @@ router.post("/", async (req, res, next) => {
         ? serializeConversation(result.conversation)
         : null,
       user: result.user ? serializeUser(result.user) : null,
+      contextMeta: result.contextMeta ?? null,
     };
 
     if (!result.ok) {

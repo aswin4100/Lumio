@@ -10,6 +10,7 @@ import {
 import { sendChatMessage } from "../api/chat.js";
 import MessageComposer from "./MessageComposer.jsx";
 import TokenUsageSummary from "./TokenUsageSummary.jsx";
+import ContextStatusBanner from "./ContextStatusBanner.jsx";
 
 const styles = {
   shell: {
@@ -211,6 +212,9 @@ export default function ConversationWorkspace() {
 
   const [sendingMessage, setSendingMessage] = useState(false);
   const [chatError, setChatError] = useState(null);
+  const [contextMetaByConversation, setContextMetaByConversation] = useState(
+    {}
+  );
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
 
@@ -407,6 +411,12 @@ export default function ConversationWorkspace() {
       if (data.user) {
         updateUser(data.user);
       }
+      if (data.contextMeta) {
+        setContextMetaByConversation((prev) => ({
+          ...prev,
+          [targetConversationId]: data.contextMeta,
+        }));
+      }
       return true;
     } catch (err) {
       if (selectedIdRef.current === targetConversationId) {
@@ -533,6 +543,7 @@ export default function ConversationWorkspace() {
                       </button>
                       <div style={styles.conversationMeta}>
                         {(conversation.totalTokens ?? 0).toLocaleString()} tokens
+                        {conversation.summary?.trim() ? " · summarized" : ""}
                       </div>
                       <div style={styles.itemActions}>
                         <button
@@ -584,6 +595,14 @@ export default function ConversationWorkspace() {
                 Refresh Messages
               </button>
             </header>
+
+            <ContextStatusBanner
+              key={selectedConversation.id}
+              conversation={selectedConversation}
+              contextMeta={
+                contextMetaByConversation[selectedConversation.id] ?? null
+              }
+            />
 
             {messagesError && (
               <div role="alert" style={styles.errorBox}>

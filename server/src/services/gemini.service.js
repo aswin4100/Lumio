@@ -71,13 +71,16 @@ export function formatHistoryForGemini(history = []) {
  *   - Text generation & multi-turn contents: https://ai.google.dev/gemini-api/docs/text-generation
  *
  * @param {{
- *   prompt: string,
+ *   prompt?: string,
  *   history?: Array<{ role: "user" | "assistant" | "system", content: string, status?: string }>,
+ *   contents?: Array<{ role: "user" | "model", parts: Array<{ text: string }> }>,
  *   systemInstruction?: string,
  *   timeoutMs?: number
  * }} params
- *   - `prompt`: Non-empty user prompt string for the current turn.
- *   - `history`: Optional chronological array of prior messages in the conversation.
+ *   - `prompt`: Non-empty user prompt string (required when pre-built `contents` is not provided).
+ *   - `history`: Optional chronological array of prior messages (used when `contents` is omitted).
+ *   - `contents`: Optional pre-built, bounded Gemini `Content[]` array from `buildModelContext()` (Phase 5).
+ *     When provided and non-empty, passed directly to `ai.models.generateContent`.
  *   - `systemInstruction`: Optional system instruction string passed in `config.systemInstruction`.
  *   - `timeoutMs`: Request timeout in milliseconds (defaults to `env.geminiTimeoutMs`).
  * @returns {Promise<{ text: string, rawUsage: object | null }>}
@@ -106,35 +109,39 @@ export function formatHistoryForGemini(history = []) {
 export async function generateAssistantReply({
   prompt,
   history = [],
+  contents,
   systemInstruction,
   timeoutMs = env.geminiTimeoutMs,
 }) {
   // TODO: Replace this stub with your @google/genai implementation.
   // Hint:
-  //   1. Validate `typeof prompt === "string" && prompt.trim().length > 0`.
+  //   1. Determine request contents:
+  //      - If `Array.isArray(contents) && contents.length > 0`, use `contents` directly (Phase 5 bounded context).
+  //      - Otherwise validate `typeof prompt === "string" && prompt.trim().length > 0` and build
+  //        `[...formatHistoryForGemini(history), { role: "user", parts: [{ text: prompt.trim() }] }]`.
   //   2. Get client via `const ai = getGeminiClient();`.
-  //   3. Build `contents = [...formatHistoryForGemini(history), { role: "user", parts: [{ text: prompt.trim() }] }]`.
-  //   4. Create `const controller = new AbortController();` and a `setTimeout(() => controller.abort(new Error("Request timed out")), timeoutMs)`.
-  //   5. Inside try/finally (always `clearTimeout(timer)`):
+  //   3. Create `const controller = new AbortController();` and a `setTimeout(() => controller.abort(new Error("Request timed out")), timeoutMs)`.
+  //   4. Inside try/finally (always `clearTimeout(timer)`):
   //      const config = { abortSignal: controller.signal };
   //      if (systemInstruction) config.systemInstruction = systemInstruction;
   //      const response = await ai.models.generateContent({
   //        model: env.geminiModel,
-  //        contents,
+  //        contents: requestContents,
   //        config,
   //      });
-  //   6. Extract `const text = typeof response.text === "string" ? response.text.trim() : "";`
+  //   5. Extract `const text = typeof response.text === "string" ? response.text.trim() : "";`
   //      If `!text`, throw a descriptive Error (e.g., empty model response).
-  //   7. Return `{ text, rawUsage: response.usageMetadata ?? null }`.
+  //   6. Return `{ text, rawUsage: response.usageMetadata ?? null }`.
   void getGeminiClient;
   void formatHistoryForGemini;
   void env;
   void prompt;
   void history;
+  void contents;
   void systemInstruction;
   void timeoutMs;
   throw new Error(
-    "TODO: implement generateAssistantReply({ prompt, history, systemInstruction, timeoutMs })"
+    "TODO: implement generateAssistantReply({ prompt, history, contents, systemInstruction, timeoutMs })"
   );
 }
 

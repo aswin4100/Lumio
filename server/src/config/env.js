@@ -19,6 +19,19 @@ function parsePositiveInt(rawValue, fallback, name) {
   return parsed;
 }
 
+function parseNonNegativeInt(rawValue, fallback, name) {
+  if (rawValue === undefined || rawValue.trim() === "") {
+    return fallback;
+  }
+  const parsed = Number.parseInt(rawValue, 10);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(
+      `Environment variable ${name} must be a non-negative integer`
+    );
+  }
+  return parsed;
+}
+
 function parseBoolean(rawValue, fallback, name) {
   if (rawValue === undefined || rawValue.trim() === "") {
     return fallback;
@@ -95,6 +108,19 @@ export const env = Object.freeze({
     25000,
     "GEMINI_TIMEOUT_MS"
   ),
+  contextWindowMessages: parsePositiveInt(
+    process.env.CONTEXT_WINDOW_MESSAGES,
+    12,
+    "CONTEXT_WINDOW_MESSAGES"
+  ),
+  contextSummaryTriggerMessages: parseNonNegativeInt(
+    process.env.CONTEXT_SUMMARY_TRIGGER_MESSAGES,
+    0,
+    "CONTEXT_SUMMARY_TRIGGER_MESSAGES"
+  ),
+  contextSystemPrompt:
+    process.env.CONTEXT_SYSTEM_PROMPT?.trim() ||
+    "You are a helpful, concise AI assistant.",
 });
 
 /**
