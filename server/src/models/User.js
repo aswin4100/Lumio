@@ -1,5 +1,26 @@
 import mongoose from "mongoose";
 
+const tokenUsageSchema = new mongoose.Schema(
+  {
+    promptTokens: {
+      type: Number,
+      default: 0,
+      min: [0, "promptTokens cannot be negative"],
+    },
+    completionTokens: {
+      type: Number,
+      default: 0,
+      min: [0, "completionTokens cannot be negative"],
+    },
+    totalTokens: {
+      type: Number,
+      default: 0,
+      min: [0, "totalTokens cannot be negative"],
+    },
+  },
+  { _id: false }
+);
+
 const userSchema = new mongoose.Schema(
   {
     name: {
@@ -21,12 +42,25 @@ const userSchema = new mongoose.Schema(
       required: [true, "Password hash is required"],
       select: false,
     },
+    tokenUsage: {
+      type: tokenUsageSchema,
+      default: () => ({
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+      }),
+    },
   },
   {
     timestamps: true,
     toJSON: {
       transform(_doc, ret) {
         ret.id = ret._id.toString();
+        ret.tokenUsage = {
+          promptTokens: ret.tokenUsage?.promptTokens ?? 0,
+          completionTokens: ret.tokenUsage?.completionTokens ?? 0,
+          totalTokens: ret.tokenUsage?.totalTokens ?? 0,
+        };
         delete ret._id;
         delete ret.__v;
         delete ret.passwordHash;
@@ -46,6 +80,11 @@ export function serializeUser(userDoc) {
     id: userDoc._id.toString(),
     name: userDoc.name,
     email: userDoc.email,
+    tokenUsage: {
+      promptTokens: userDoc.tokenUsage?.promptTokens ?? 0,
+      completionTokens: userDoc.tokenUsage?.completionTokens ?? 0,
+      totalTokens: userDoc.tokenUsage?.totalTokens ?? 0,
+    },
     createdAt: userDoc.createdAt,
   };
 }

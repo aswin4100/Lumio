@@ -9,6 +9,7 @@ import {
 } from "../api/conversations.js";
 import { sendChatMessage } from "../api/chat.js";
 import MessageComposer from "./MessageComposer.jsx";
+import TokenUsageSummary from "./TokenUsageSummary.jsx";
 
 const styles = {
   shell: {
@@ -175,6 +176,15 @@ const styles = {
     color: "#64748b",
     marginBottom: "6px",
   },
+  messageTokens: {
+    marginTop: "8px",
+    fontSize: "11px",
+    color: "#64748b",
+  },
+  conversationMeta: {
+    fontSize: "11px",
+    color: "#64748b",
+  },
   muted: {
     color: "#64748b",
     fontSize: "14px",
@@ -182,7 +192,7 @@ const styles = {
 };
 
 export default function ConversationWorkspace() {
-  const { user, logout, submitting: authSubmitting } = useAuth();
+  const { user, logout, updateUser, submitting: authSubmitting } = useAuth();
 
   const [conversations, setConversations] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
@@ -394,6 +404,9 @@ export default function ConversationWorkspace() {
         assistantMessage: data.assistantMessage,
         conversation: data.conversation,
       });
+      if (data.user) {
+        updateUser(data.user);
+      }
       return true;
     } catch (err) {
       if (selectedIdRef.current === targetConversationId) {
@@ -432,6 +445,13 @@ export default function ConversationWorkspace() {
             Log out
           </button>
         </div>
+
+        <TokenUsageSummary
+          userTokenUsage={user?.tokenUsage}
+          conversationTotalTokens={
+            selectedConversation ? (selectedConversation.totalTokens ?? 0) : null
+          }
+        />
 
         <form style={styles.createForm} onSubmit={handleCreate}>
           <input
@@ -511,6 +531,9 @@ export default function ConversationWorkspace() {
                       >
                         {conversation.title}
                       </button>
+                      <div style={styles.conversationMeta}>
+                        {(conversation.totalTokens ?? 0).toLocaleString()} tokens
+                      </div>
                       <div style={styles.itemActions}>
                         <button
                           type="button"
@@ -547,7 +570,9 @@ export default function ConversationWorkspace() {
                   {selectedConversation.title}
                 </h1>
                 <div style={styles.muted}>
-                  Conversation ID: <code>{selectedConversation.id}</code>
+                  Conversation ID: <code>{selectedConversation.id}</code> ·{" "}
+                  {(selectedConversation.totalTokens ?? 0).toLocaleString()}{" "}
+                  tokens
                 </div>
               </div>
               <button
@@ -600,6 +625,16 @@ export default function ConversationWorkspace() {
                     <div style={{ whiteSpace: "pre-wrap" }}>
                       {message.content}
                     </div>
+                    {message.tokenCount?.total > 0 && (
+                      <div style={styles.messageTokens}>
+                        Tokens: prompt{" "}
+                        {(message.tokenCount.prompt ?? 0).toLocaleString()} ·
+                        completion{" "}
+                        {(message.tokenCount.completion ?? 0).toLocaleString()}{" "}
+                        · total{" "}
+                        {(message.tokenCount.total ?? 0).toLocaleString()}
+                      </div>
+                    )}
                   </article>
                 ))}
               </div>

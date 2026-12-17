@@ -51,6 +51,12 @@ export function AuthProvider({ children }) {
 
   const clearError = useCallback(() => setError(null), []);
 
+  const updateUser = useCallback((nextUser) => {
+    if (nextUser) {
+      setUser(nextUser);
+    }
+  }, []);
+
   const refreshUser = useCallback(async () => {
     try {
       const data = await apiRequest("/api/auth/me", { method: "GET" });
@@ -133,6 +139,7 @@ export function AuthProvider({ children }) {
         submitting,
         error,
         clearError,
+        updateUser,
         refreshUser,
         register,
         login,
