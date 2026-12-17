@@ -208,7 +208,14 @@ const styles = {
 };
 
 export default function ConversationWorkspace() {
-  const { user, logout, updateUser, submitting: authSubmitting } = useAuth();
+  const {
+    user,
+    loading: authLoading,
+    logout,
+    updateUser,
+    handleUnauthorized,
+    submitting: authSubmitting,
+  } = useAuth();
 
   const [conversations, setConversations] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
@@ -235,6 +242,19 @@ export default function ConversationWorkspace() {
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
   const streamAbortRef = useRef(null);
+  const loadedUserIdRef = useRef(null);
+
+  const expireSession = useCallback(() => {
+    streamAbortRef.current?.abort();
+    loadedUserIdRef.current = null;
+    setConversations([]);
+    setSelectedId(null);
+    setMessages([]);
+    setStreamingState(null);
+    handleUnauthorized(
+      "Your session expired or was not authenticated. Please sign in again."
+    );
+  }, [handleUnauthorized]);
 
   useEffect(() => {
     return () => {
@@ -251,6 +271,10 @@ export default function ConversationWorkspace() {
   }, [rateLimitSecondsLeft]);
 
   const loadConversations = useCallback(async () => {
+    if (authLoading || !user?.id) {
+      return;
+    }
+
     setLoadingList(true);
     setListError(null);
     try {
@@ -261,42 +285,61 @@ export default function ConversationWorkspace() {
         return items[0]?.id ?? null;
       });
     } catch (err) {
+      if (err?.status === 401) {
+        expireSession();
+        return;
+      }
       setListError(err.message);
     } finally {
       setLoadingList(false);
     }
-  }, []);
+  }, [authLoading, user?.id, expireSession]);
 
   useEffect(() => {
-    loadConversations();
-  }, [loadConversations]);
-
-  const loadMessages = useCallback(async (conversationId) => {
-    if (!conversationId) {
-      setMessages([]);
-      setMessagesError(null);
+    if (authLoading || !user?.id) {
       return;
     }
-
-    setLoadingMessages(true);
-    setMessagesError(null);
-    try {
-      const items = await fetchConversationMessages(conversationId);
-      setMessages(items);
-    } catch (err) {
-      setMessages([]);
-      setMessagesError(err.message);
-    } finally {
-      setLoadingMessages(false);
+    // Guard against duplicate fetches or retry loops for the same authenticated user.
+    if (loadedUserIdRef.current === user.id) {
+      return;
     }
-  }, []);
+    loadedUserIdRef.current = user.id;
+    loadConversations();
+  }, [authLoading, user?.id, loadConversations]);
+
+  const loadMessages = useCallback(
+    async (conversationId) => {
+      if (authLoading || !user?.id || !conversationId) {
+        setMessages([]);
+        setMessagesError(null);
+        return;
+      }
+
+      setLoadingMessages(true);
+      setMessagesError(null);
+      try {
+        const items = await fetchConversationMessages(conversationId);
+        setMessages(items);
+      } catch (err) {
+        if (err?.status === 401) {
+          expireSession();
+          return;
+        }
+        setMessages([]);
+        setMessagesError(err.message);
+      } finally {
+        setLoadingMessages(false);
+      }
+    },
+    [authLoading, user?.id, expireSession]
+  );
 
   useEffect(() => {
     let cancelled = false;
     setChatError(null);
 
     async function run() {
-      if (!selectedId) {
+      if (authLoading || !user?.id || !selectedId) {
         setMessages([]);
         setMessagesError(null);
         return;
@@ -311,6 +354,10 @@ export default function ConversationWorkspace() {
         }
       } catch (err) {
         if (!cancelled) {
+          if (err?.status === 401) {
+            expireSession();
+            return;
+          }
           setMessages([]);
           setMessagesError(err.message);
         }
@@ -325,10 +372,11 @@ export default function ConversationWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [selectedId]);
+  }, [authLoading, user?.id, selectedId, expireSession]);
 
   async function handleCreate(event) {
     event.preventDefault();
+    if (!user?.id) return;
     setBusyAction(true);
     setListError(null);
     try {
@@ -337,6 +385,10 @@ export default function ConversationWorkspace() {
       setSelectedId(created.id);
       setNewTitle("");
     } catch (err) {
+      if (err?.status === 401) {
+        expireSession();
+        return;
+      }
       setListError(err.message);
     } finally {
       setBusyAction(false);
@@ -372,6 +424,10 @@ export default function ConversationWorkspace() {
       setEditingId(null);
       setEditingTitle("");
     } catch (err) {
+      if (err?.status === 401) {
+        expireSession();
+        return;
+      }
       setListError(err.message);
     } finally {
       setBusyAction(false);
@@ -397,6 +453,10 @@ export default function ConversationWorkspace() {
         cancelEditing();
       }
     } catch (err) {
+      if (err?.status === 401) {
+        expireSession();
+        return;
+      }
       setListError(err.message);
     } finally {
       setBusyAction(false);
@@ -524,9 +584,14 @@ export default function ConversationWorkspace() {
       });
       return true;
     } catch (err) {
+      if (err?.status === 401) {
+        expireSession();
+        return false;
+      }
+
       if (err?.name === "AbortError") {
         // Reload persisted messages so any server-recorded "aborted" turn appears cleanly.
-        if (selectedIdRef.current === targetConversationId) {
+        if (user?.id && selectedIdRef.current === targetConversationId) {
           loadMessages(targetConversationId);
         }
         return userMessagePersisted;

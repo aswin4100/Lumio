@@ -73,6 +73,12 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
+  const handleUnauthorized = useCallback((message = null) => {
+    setUser(null);
+    setLoading(false);
+    setError(message);
+  }, []);
+
   const refreshUser = useCallback(async () => {
     try {
       const data = await apiRequest("/api/auth/me", { method: "GET" });
@@ -94,8 +100,33 @@ export function AuthProvider({ children }) {
   }, []);
 
   useEffect(() => {
-    refreshUser();
-  }, [refreshUser]);
+    let active = true;
+    (async () => {
+      try {
+        const data = await apiRequest("/api/auth/me", { method: "GET" });
+        if (!active) return;
+        setUser(data.user ?? null);
+        setError(null);
+      } catch (err) {
+        if (!active) return;
+        setUser(null);
+        // 401 simply means the visitor is not signed in yet; do not loop or show an error.
+        if (err.status !== 401) {
+          setError(err.message);
+        } else {
+          setError(null);
+        }
+      } finally {
+        if (active) {
+          setLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const register = useCallback(async ({ name, email, password }) => {
     setSubmitting(true);
@@ -138,11 +169,12 @@ export function AuthProvider({ children }) {
     setError(null);
     try {
       await apiRequest("/api/auth/logout", { method: "POST" });
-      setUser(null);
     } catch (err) {
-      setError(err.message);
-      throw err;
+      if (err.status !== 401) {
+        setError(err.message);
+      }
     } finally {
+      setUser(null);
       setSubmitting(false);
     }
   }, []);
@@ -156,6 +188,7 @@ export function AuthProvider({ children }) {
         error,
         clearError,
         updateUser,
+        handleUnauthorized,
         refreshUser,
         register,
         login,

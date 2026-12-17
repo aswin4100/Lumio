@@ -52,22 +52,26 @@ function parseSameSite(rawValue, fallback) {
   return normalized;
 }
 
-function parseClientOrigins(rawValue) {
-  const origins = rawValue
+function parseClientOrigins(rawValues) {
+  const combined = rawValues
+    .filter((v) => typeof v === "string" && v.trim().length > 0)
+    .join(",");
+
+  const origins = combined
     .split(",")
     .map((entry) => entry.trim().replace(/\/+$/, ""))
     .filter(Boolean);
 
   if (origins.length === 0) {
     throw new Error(
-      "CLIENT_ORIGIN must contain at least one explicit origin URL"
+      "CLIENT_ORIGIN (or CLIENT_URL) must contain at least one explicit origin URL"
     );
   }
 
   for (const origin of origins) {
     if (origin === "*") {
       throw new Error(
-        'CLIENT_ORIGIN cannot contain "*" when CORS credentials are enabled'
+        'CLIENT_ORIGIN/CLIENT_URL cannot contain "*" when CORS credentials are enabled'
       );
     }
     try {
@@ -77,7 +81,7 @@ function parseClientOrigins(rawValue) {
       }
     } catch {
       throw new Error(
-        `Invalid origin in CLIENT_ORIGIN: "${origin}" (expected http:// or https:// URL)`
+        `Invalid origin in CLIENT_ORIGIN/CLIENT_URL: "${origin}" (expected http:// or https:// URL)`
       );
     }
   }
@@ -87,18 +91,21 @@ function parseClientOrigins(rawValue) {
 
 const nodeEnv = process.env.NODE_ENV?.trim() || "development";
 const isProduction = nodeEnv === "production";
-const clientOrigins = parseClientOrigins(requireEnv("CLIENT_ORIGIN"));
+const clientOrigins = parseClientOrigins([
+  process.env.CLIENT_ORIGIN,
+  process.env.CLIENT_URL,
+]);
 const clientOrigin = clientOrigins[0];
 
-const cookieSameSite = parseSameSite(
-  process.env.COOKIE_SAME_SITE,
-  isProduction ? "none" : "lax"
-);
-const cookieSecure = parseBoolean(
-  process.env.COOKIE_SECURE,
-  isProduction,
-  "COOKIE_SECURE"
-);
+// In production (cross-site Vercel <-> Render HTTPS), always enforce
+// SameSite=None + Secure so browsers accept and send cross-site auth cookies
+// even if local dev values were copied into deployment env vars.
+const cookieSameSite = isProduction
+  ? "none"
+  : parseSameSite(process.env.COOKIE_SAME_SITE, "lax");
+const cookieSecure = isProduction
+  ? true
+  : parseBoolean(process.env.COOKIE_SECURE, false, "COOKIE_SECURE");
 
 if (cookieSameSite === "none" && !cookieSecure) {
   throw new Error(
@@ -203,8 +210,8 @@ export const env = Object.freeze({
 export function getAuthCookieOptions() {
   return {
     httpOnly: true,
-    secure: env.cookieSecure,
-    sameSite: env.cookieSameSite,
+    secure: env.isProduction ? true : env.cookieSecure,
+    sameSite: env.isProduction ? "none" : env.cookieSameSite,
     path: "/",
     maxAge: env.cookieMaxAgeMs,
   };
@@ -219,8 +226,8 @@ export function getAuthCookieOptions() {
 export function getClearCookieOptions() {
   return {
     httpOnly: true,
-    secure: env.cookieSecure,
-    sameSite: env.cookieSameSite,
+    secure: env.isProduction ? true : env.cookieSecure,
+    sameSite: env.isProduction ? "none" : env.cookieSameSite,
     path: "/",
   };
 }

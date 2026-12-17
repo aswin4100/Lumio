@@ -24,11 +24,10 @@ const DB_READY_STATES = Object.freeze({
 
 const app = express();
 
-// Configure reverse-proxy trust so req.ip and req.secure reflect real client info behind proxies.
+// Configure reverse-proxy trust before middleware/routes so req.secure and req.ip
+// work accurately behind Render's TLS-terminating proxy.
 // Official docs: https://expressjs.com/en/guide/behind-proxies.html
-if (env.trustProxyHops > 0) {
-  app.set("trust proxy", env.trustProxyHops);
-}
+app.set("trust proxy", env.trustProxyHops > 0 ? env.trustProxyHops : 1);
 
 // Security headers (crossOriginResourcePolicy: "cross-origin" keeps API responses readable by the Vite frontend).
 // Official docs: https://helmetjs.github.io/
