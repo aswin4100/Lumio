@@ -146,6 +146,117 @@ export async function generateAssistantReply({
 }
 
 /**
+ * TODO (Phase 6 - Core Logic #1): Implement streaming Gemini reply generation.
+ *
+ * Purpose:
+ *   Streams an assistant reply from `@google/genai`'s `ai.models.generateContentStream`
+ *   while enforcing both an internal `timeoutMs` deadline and an optional external
+ *   `signal` (e.g., client SSE disconnect). Emits each non-empty `chunk.text` delta
+ *   via `onChunk(deltaText)`, accumulates `fullText`, captures the latest
+ *   `chunk.usageMetadata` as `rawUsage`, and returns `{ text: fullText, rawUsage }`.
+ *
+ * Docs:
+ *   - Streaming text generation: https://ai.google.dev/gemini-api/docs/text-generation#streaming
+ *   - `@google/genai` JS SDK (`generateContentStream`, `config.abortSignal`, `chunk.usageMetadata`):
+ *     https://github.com/googleapis/js-genai
+ *
+ * @param {{
+ *   prompt?: string,
+ *   history?: Array<{ role: "user" | "assistant" | "system", content: string, status?: string }>,
+ *   contents?: Array<{ role: "user" | "model", parts: Array<{ text: string }> }>,
+ *   systemInstruction?: string,
+ *   timeoutMs?: number,
+ *   signal?: AbortSignal,
+ *   onChunk?: (deltaText: string) => void
+ * }} params
+ *   - `prompt`: Non-empty user prompt (required when pre-built `contents` is omitted).
+ *   - `history`: Optional prior message history (used when `contents` is omitted).
+ *   - `contents`: Optional pre-built bounded `Content[]` from `buildModelContext()`.
+ *   - `systemInstruction`: Optional system instruction string for `config.systemInstruction`.
+ *   - `timeoutMs`: Request timeout in milliseconds (defaults to `env.geminiTimeoutMs`).
+ *   - `signal`: Optional external `AbortSignal` triggered when the SSE client disconnects.
+ *   - `onChunk`: Optional callback invoked synchronously for each non-empty `chunk.text`.
+ * @returns {Promise<{ text: string, rawUsage: object | null }>}
+ *   Resolves to:
+ *     - `text`: Full accumulated assistant reply string (trimmed or exact concatenation).
+ *     - `rawUsage`: Latest `chunk.usageMetadata` seen on the stream (typically on the final chunk), or `null`.
+ *   Throws:
+ *     - `GeminiConfigError` if `GEMINI_API_KEY` is missing.
+ *     - Abort error if `signal` aborts (client disconnected) or `timeoutMs` elapses.
+ *       Tip: Distinguish client abort vs timeout (e.g., check `signal?.aborted` vs timeout reason
+ *       or throw an Error with `name: "TimeoutError"` on timeout) so the route persists
+ *       `status: "aborted"` on client disconnect and `status: "failed"` (`504`) on timeout.
+ *     - `ApiError` or network error if the upstream Gemini call fails.
+ *     - An Error if the completed stream yields zero non-whitespace text.
+ *   Side effects:
+ *     - Makes one outbound streaming HTTPS request to the Gemini API.
+ *     - Invokes `onChunk(delta)` for each non-empty chunk.
+ *     - Must ALWAYS clear the timeout timer and detach any `signal` abort listener in `finally`.
+ *
+ * Test cases / assertions to write:
+ *   1. Calls `ai.models.generateContentStream` with `model: env.geminiModel`, resolved `contents`,
+ *      optional `config.systemInstruction`, and `config.abortSignal`.
+ *   2. Invokes `onChunk` once per non-empty `chunk.text` in order, skips empty/undefined `chunk.text`
+ *      (e.g., metadata-only final chunk), and returns concatenated `{ text, rawUsage }`.
+ *   3. Captures `rawUsage` from the final chunk's `usageMetadata` (returning `null` if never present).
+ *   4. Aborts cleanly when the external `signal` fires (including if already aborted before start)
+ *      and removes the abort event listener in `finally`.
+ *   5. Aborts and throws a timeout error when `timeoutMs` expires, clearing the timer in `finally`
+ *      on both success and failure.
+ *   6. Throws an Error if the stream finishes with empty accumulated text.
+ */
+export async function streamAssistantReply({
+  prompt,
+  history = [],
+  contents,
+  systemInstruction,
+  timeoutMs = env.geminiTimeoutMs,
+  signal,
+  onChunk,
+}) {
+  // TODO: Replace this stub with your @google/genai streaming implementation.
+  // Hint:
+  //   1. Build `requestContents` (same rule as `generateAssistantReply`).
+  //   2. Get client via `const ai = getGeminiClient();`.
+  //   3. Create an internal `controller = new AbortController()` linked to both:
+  //      - external `signal` (if already aborted, abort immediately; else add `{ once: true }` listener)
+  //      - `timer = setTimeout(() => controller.abort(timeoutErr), timeoutMs)`
+  //   4. Inside `try / finally` (clearTimeout + removeEventListener):
+  //      const stream = await ai.models.generateContentStream({
+  //        model: env.geminiModel,
+  //        contents: requestContents,
+  //        config: {
+  //          abortSignal: controller.signal,
+  //          ...(systemInstruction ? { systemInstruction } : {}),
+  //        },
+  //      });
+  //      let fullText = "";
+  //      let rawUsage = null;
+  //      for await (const chunk of stream) {
+  //        if (chunk.usageMetadata) rawUsage = chunk.usageMetadata;
+  //        if (typeof chunk.text === "string" && chunk.text.length > 0) {
+  //          fullText += chunk.text;
+  //          onChunk?.(chunk.text);
+  //        }
+  //      }
+  //      if (!fullText.trim()) throw new Error("Model returned an empty response");
+  //      return { text: fullText, rawUsage };
+  void getGeminiClient;
+  void formatHistoryForGemini;
+  void env;
+  void prompt;
+  void history;
+  void contents;
+  void systemInstruction;
+  void timeoutMs;
+  void signal;
+  void onChunk;
+  throw new Error(
+    "TODO: implement streamAssistantReply({ prompt, contents, systemInstruction, timeoutMs, signal, onChunk })"
+  );
+}
+
+/**
  * TODO (Phase 3 - Core Logic #2): Implement safe Gemini error classification.
  *
  * Purpose:

@@ -7,7 +7,7 @@ import {
   fetchConversations,
   renameConversation,
 } from "../api/conversations.js";
-import { sendChatMessage } from "../api/chat.js";
+import { streamChatMessage } from "../api/chat.js";
 import MessageComposer from "./MessageComposer.jsx";
 import TokenUsageSummary from "./TokenUsageSummary.jsx";
 import ContextStatusBanner from "./ContextStatusBanner.jsx";
@@ -162,13 +162,19 @@ const styles = {
     padding: "12px 14px",
     borderRadius: "8px",
     border:
-      status === "failed" ? "1px solid #fecaca" : "1px solid #e2e8f0",
+      status === "failed"
+        ? "1px solid #fecaca"
+        : status === "aborted"
+          ? "1px solid #fde68a"
+          : "1px solid #e2e8f0",
     backgroundColor:
       status === "failed"
         ? "#fef2f2"
-        : role === "user"
-          ? "#eff6ff"
-          : "#ffffff",
+        : status === "aborted"
+          ? "#fffbeb"
+          : role === "user"
+            ? "#eff6ff"
+            : "#ffffff",
   }),
   messageMeta: {
     display: "flex",
@@ -211,12 +217,20 @@ export default function ConversationWorkspace() {
   const [messagesError, setMessagesError] = useState(null);
 
   const [sendingMessage, setSendingMessage] = useState(false);
+  const [streamingState, setStreamingState] = useState(null);
   const [chatError, setChatError] = useState(null);
   const [contextMetaByConversation, setContextMetaByConversation] = useState(
     {}
   );
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
+  const streamAbortRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      streamAbortRef.current?.abort();
+    };
+  }, []);
 
   const loadConversations = useCallback(async () => {
     setLoadingList(true);
@@ -347,6 +361,9 @@ export default function ConversationWorkspace() {
   }
 
   async function handleDelete(conversationId) {
+    if (streamingState?.conversationId === conversationId) {
+      streamAbortRef.current?.abort();
+    }
     setBusyAction(true);
     setListError(null);
     try {
@@ -391,46 +408,123 @@ export default function ConversationWorkspace() {
     }
   }
 
+  function handleStopStreaming() {
+    streamAbortRef.current?.abort();
+  }
+
   async function handleSendMessage(prompt) {
     const targetConversationId = selectedIdRef.current;
     if (!targetConversationId) return false;
 
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+
+    let userMessagePersisted = false;
+
     setSendingMessage(true);
     setChatError(null);
+    setStreamingState({ conversationId: targetConversationId, text: "" });
+
     try {
-      const data = await sendChatMessage({
+      await streamChatMessage({
         conversationId: targetConversationId,
         prompt,
+        signal: controller.signal,
+        onEvent: ({ event, data }) => {
+          if (event === "meta") {
+            if (data?.userMessage) {
+              userMessagePersisted = true;
+              applyPersistedTurn({
+                targetConversationId,
+                userMessage: data.userMessage,
+              });
+            }
+            if (data?.contextMeta) {
+              setContextMetaByConversation((prev) => ({
+                ...prev,
+                [targetConversationId]: data.contextMeta,
+              }));
+            }
+            return;
+          }
+
+          if (event === "chunk") {
+            if (typeof data?.delta === "string" && data.delta.length > 0) {
+              setStreamingState((prev) =>
+                prev && prev.conversationId === targetConversationId
+                  ? { ...prev, text: prev.text + data.delta }
+                  : prev
+              );
+            }
+            return;
+          }
+
+          if (event === "done") {
+            setStreamingState((prev) =>
+              prev?.conversationId === targetConversationId ? null : prev
+            );
+            if (data?.userMessage) {
+              userMessagePersisted = true;
+            }
+            applyPersistedTurn({
+              targetConversationId,
+              userMessage: data?.userMessage,
+              assistantMessage: data?.assistantMessage,
+              conversation: data?.conversation,
+            });
+            if (data?.user) {
+              updateUser(data.user);
+            }
+            if (data?.contextMeta) {
+              setContextMetaByConversation((prev) => ({
+                ...prev,
+                [targetConversationId]: data.contextMeta,
+              }));
+            }
+            return;
+          }
+
+          if (event === "error") {
+            setStreamingState((prev) =>
+              prev?.conversationId === targetConversationId ? null : prev
+            );
+            if (selectedIdRef.current === targetConversationId) {
+              setChatError(data?.error || "Streaming response failed");
+            }
+            if (data?.userMessage) {
+              userMessagePersisted = true;
+            }
+            applyPersistedTurn({
+              targetConversationId,
+              userMessage: data?.userMessage,
+              assistantMessage: data?.assistantMessage,
+              conversation: data?.conversation,
+            });
+          }
+        },
       });
-      applyPersistedTurn({
-        targetConversationId,
-        userMessage: data.userMessage,
-        assistantMessage: data.assistantMessage,
-        conversation: data.conversation,
-      });
-      if (data.user) {
-        updateUser(data.user);
-      }
-      if (data.contextMeta) {
-        setContextMetaByConversation((prev) => ({
-          ...prev,
-          [targetConversationId]: data.contextMeta,
-        }));
-      }
       return true;
     } catch (err) {
+      if (err?.name === "AbortError") {
+        // Reload persisted messages so any server-recorded "aborted" turn appears cleanly.
+        if (selectedIdRef.current === targetConversationId) {
+          loadMessages(targetConversationId);
+        }
+        return userMessagePersisted;
+      }
+
       if (selectedIdRef.current === targetConversationId) {
         setChatError(err.message);
       }
-      applyPersistedTurn({
-        targetConversationId,
-        userMessage: err.userMessage,
-        assistantMessage: err.assistantMessage,
-        conversation: err.conversation,
-      });
-      // Clear input if the server already persisted the user message so it isn't double-sent.
-      return Boolean(err.userMessage);
+      return userMessagePersisted;
     } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+      setStreamingState((prev) =>
+        prev?.conversationId === targetConversationId ? null : prev
+      );
       setSendingMessage(false);
     }
   }
@@ -618,7 +712,8 @@ export default function ConversationWorkspace() {
 
             {loadingMessages ? (
               <p style={styles.muted}>Loading messages...</p>
-            ) : messages.length === 0 ? (
+            ) : messages.length === 0 &&
+              streamingState?.conversationId !== selectedConversation.id ? (
               <p style={styles.muted}>
                 No messages in this conversation yet. Send a prompt below to
                 start chatting.
@@ -656,16 +751,26 @@ export default function ConversationWorkspace() {
                     )}
                   </article>
                 ))}
-              </div>
-            )}
 
-            {sendingMessage && (
-              <p style={styles.muted}>Waiting for assistant reply...</p>
+                {streamingState?.conversationId === selectedConversation.id && (
+                  <article style={styles.messageCard("assistant", "completed")}>
+                    <div style={styles.messageMeta}>
+                      <strong>assistant</strong>
+                      <span>[streaming...]</span>
+                    </div>
+                    <div style={{ whiteSpace: "pre-wrap" }}>
+                      {streamingState.text || "Thinking..."}
+                    </div>
+                  </article>
+                )}
+              </div>
             )}
 
             <MessageComposer
               onSend={handleSendMessage}
+              onStop={handleStopStreaming}
               disabled={sendingMessage || loadingMessages}
+              streaming={sendingMessage}
             />
           </>
         ) : (

@@ -32,9 +32,25 @@ const styles = {
     cursor: disabled ? "not-allowed" : "pointer",
     whiteSpace: "nowrap",
   }),
+  stopBtn: {
+    padding: "10px 16px",
+    borderRadius: "8px",
+    border: "1px solid #fecaca",
+    backgroundColor: "#fef2f2",
+    color: "#991b1b",
+    fontWeight: 600,
+    fontSize: "14px",
+    cursor: "pointer",
+    whiteSpace: "nowrap",
+  },
 };
 
-export default function MessageComposer({ onSend, disabled = false }) {
+export default function MessageComposer({
+  onSend,
+  onStop,
+  disabled = false,
+  streaming = false,
+}) {
   const [prompt, setPrompt] = useState("");
 
   async function submitPrompt() {
@@ -72,13 +88,19 @@ export default function MessageComposer({ onSend, disabled = false }) {
         onKeyDown={handleKeyDown}
         disabled={disabled}
       />
-      <button
-        type="submit"
-        style={styles.sendBtn(isSubmitDisabled)}
-        disabled={isSubmitDisabled}
-      >
-        {disabled ? "Sending..." : "Send"}
-      </button>
+      {streaming && onStop ? (
+        <button type="button" style={styles.stopBtn} onClick={onStop}>
+          Stop
+        </button>
+      ) : (
+        <button
+          type="submit"
+          style={styles.sendBtn(isSubmitDisabled)}
+          disabled={isSubmitDisabled}
+        >
+          {disabled ? "Sending..." : "Send"}
+        </button>
+      )}
     </form>
   );
 }

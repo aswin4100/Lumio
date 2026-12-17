@@ -10,6 +10,7 @@ import { env } from "../config/env.js";
 import {
   classifyGeminiError,
   generateAssistantReply,
+  streamAssistantReply,
 } from "../services/gemini.service.js";
 import {
   normalizeUsageMetadata,
@@ -252,6 +253,227 @@ router.post("/", async (req, res, next) => {
     return res.status(201).json(serializedPayload);
   } catch (err) {
     return next(err);
+  }
+});
+
+/**
+ * TODO (Phase 6 - Core Logic #2): Implement safe Server-Sent Events frame writer.
+ *
+ * Purpose:
+ *   Formats a single SSE frame (`event: <eventName>\ndata: <JSON>\n\n`) and
+ *   writes it to an open Express response stream without throwing if the client
+ *   socket has already closed or ended.
+ *
+ * Docs:
+ *   - MDN Server-Sent Events format:
+ *     https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events#event_stream_format
+ *   - Node.js `http.ServerResponse` (`res.writableEnded`, `res.destroyed`, `res.write`):
+ *     https://nodejs.org/api/http.html#class-httpserverresponse
+ *
+ * @param {import("express").Response} res
+ *   Express response object configured for `text/event-stream`.
+ * @param {string} eventName
+ *   SSE event type name (e.g., `"meta"`, `"chunk"`, `"done"`, `"error"`).
+ *   Must not contain newlines.
+ * @param {unknown} payload
+ *   JSON-serializable event payload object.
+ * @returns {boolean}
+ *   Returns `true` if the frame was written to `res`, or `false` if `res` was
+ *   already ended/destroyed (or if writing failed because the socket closed).
+ *   Side effects: Writes one UTF-8 SSE frame to the HTTP response stream when open.
+ *
+ * Test cases / assertions to write:
+ *   1. Writes exact string `event: chunk\ndata: {"delta":"Hello"}\n\n` to a mock
+ *      open `res` and returns `true`.
+ *   2. Returns `false` and does NOT call `res.write` when `res.writableEnded === true`
+ *      or `res.destroyed === true`.
+ *   3. Sanitizes/validates `eventName` (no `\r`/`\n` header injection) and safely
+ *      handles `res.write` throwing (returning `false` instead of crashing the server).
+ */
+export function writeSseEvent(res, eventName, payload) {
+  // TODO: Replace this stub with your safe SSE writer implementation.
+  // Hint:
+  //   1. If `!res || res.writableEnded || res.destroyed` return `false`.
+  //   2. Sanitize/validate `eventName` (single-line non-empty string).
+  //   3. Format: `const frame = \`event: \${eventName}\ndata: \${JSON.stringify(payload)}\n\n\`;`
+  //   4. Inside try/catch: `res.write(frame); return true;` (in catch: return `false`).
+  void res;
+  void eventName;
+  void payload;
+  throw new Error("TODO: implement writeSseEvent(res, eventName, payload)");
+}
+
+/**
+ * TODO (Phase 6 - Core Logic #3): Implement SSE streaming chat turn orchestration.
+ *
+ * Purpose:
+ *   Handles a full streaming chat turn over Server-Sent Events (`POST /api/chat/stream`):
+ *     1. Verifies conversation ownership (`Conversation.findOne({ _id: conversationId, userId })`).
+ *        If missing or not owned, responds with HTTP `404` JSON BEFORE setting SSE headers.
+ *     2. Loads prior completed messages in chronological order, persists the `"user"`
+ *        message (`status: "completed"`), and builds bounded context via Phase 5's
+ *        `buildModelContext(...)`.
+ *     3. Sets SSE response headers:
+ *          - `Content-Type: text/event-stream; charset=utf-8`
+ *          - `Cache-Control: no-cache, no-transform`
+ *          - `Connection: keep-alive`
+ *          - `X-Accel-Buffering: no`
+ *        and calls `res.flushHeaders?.()` so the client receives headers immediately.
+ *     4. Emits an initial `meta` SSE event: `{ userMessage, contextMeta }`.
+ *     5. Creates an `AbortController` and listens for client disconnect using
+ *        **`res.on("close", ...)`** (checking `!res.writableEnded`).
+ *        IMPORTANT Node 18+/20+ POST gotcha: Do NOT rely on `req.on("close")` alone
+ *        after `express.json()` parses the POST body, because `req`'s readable stream
+ *        closes as soon as the request body finishes reading—not when the client disconnects!
+ *     6. Calls `streamAssistantReply({ prompt, contents, systemInstruction, timeoutMs: env.geminiTimeoutMs, signal: abortController.signal, onChunk })`,
+ *        tracking partial text locally and calling `writeSseEvent(res, "chunk", { delta })`
+ *        for each streamed piece.
+ *     7. Finalization:
+ *        - On success: persists `"assistant"` message (`status: "completed"`),
+ *          normalizes & records token usage via `normalizeUsageMetadata` +
+ *          `recordTurnTokenUsage`, updates `conversation.lastMessageAt`, optionally
+ *          runs non-fatal rolling summary refresh (`shouldRefreshSummary` +
+ *          `summarizeMessages`), emits `done` SSE event with serialized
+ *          `{ userMessage, assistantMessage, conversation, user, contextMeta }`,
+ *          and ends `res`.
+ *        - On client disconnect / abort (`clientDisconnected` / `abortController.signal.aborted`):
+ *          persists `"assistant"` message with `status: "aborted"` and partial
+ *          text (or `"[Response stopped]"` if nothing was streamed yet), updates
+ *          `conversation.lastMessageAt`, does NOT record token usage, and ends `res`
+ *          cleanly without writing to a closed socket.
+ *        - On Gemini timeout or upstream error: classifies via `classifyGeminiError(err)`,
+ *          persists `"assistant"` message with `status: "failed"` and safe
+ *          `error.message`, updates `conversation.lastMessageAt`, emits `error`
+ *          SSE event with `{ error, code, retryable, userMessage, assistantMessage, conversation }`,
+ *          and ends `res`.
+ *     8. Always removes the `res` `"close"` listener in `finally`.
+ *
+ * Docs:
+ *   - `@google/genai` streaming: https://ai.google.dev/gemini-api/docs/text-generation#streaming
+ *   - Express `res.flushHeaders`: https://expressjs.com/en/5x/api.html
+ *   - MDN SSE: https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events
+ *
+ * @param {{
+ *   userId: string,
+ *   conversationId: string,
+ *   prompt: string,
+ *   req: import("express").Request,
+ *   res: import("express").Response
+ * }} params
+ * @returns {Promise<void>}
+ *   Side effects:
+ *     - Writes SSE headers and `meta` / `chunk` / `done` or `error` events to `res`, then calls `res.end()`.
+ *     - Inserts `"user"` and `"assistant"` `Message` documents (`"completed"`, `"aborted"`, or `"failed"`).
+ *     - Updates `Conversation.lastMessageAt` (and on completed turns: `tokenCount`, `Conversation.totalTokens`, `User.tokenUsage`, and optional rolling summary).
+ *
+ * Test cases / assertions to write:
+ *   1. Missing or unowned conversation -> sends `404` JSON without setting `text/event-stream`
+ *      headers and creates zero messages.
+ *   2. Happy path -> sets SSE headers, emits `meta`, emits 1+ `chunk` events, persists
+ *      `"completed"` assistant message with `tokenCount`, increments `Conversation.totalTokens`
+ *      and `User.tokenUsage`, emits `done` with serialized payloads, and ends `res`.
+ *   3. Client disconnect mid-stream (`res` emits `"close"` before `res.writableEnded`) ->
+ *      aborts `AbortController`, persists `"assistant"` with `status: "aborted"` and any
+ *      partial text, does NOT increment token counts, and does NOT throw writing to a closed socket.
+ *   4. Timeout / upstream error -> persists `"assistant"` with `status: "failed"` and safe
+ *      classified message, emits `error` SSE event with no raw SDK text/stack traces, and ends `res`.
+ */
+export async function handleStreamingChatTurn({
+  userId,
+  conversationId,
+  prompt,
+  req,
+  res,
+}) {
+  // TODO: Replace this stub with your streaming SSE turn implementation.
+  // Hint:
+  //   1. Check `const conversation = await Conversation.findOne({ _id: conversationId, userId });`
+  //      if (!conversation) { res.status(404).json({ error: "Conversation not found" }); return; }
+  //   2. Load prior completed history, create `userMessage`, and call `buildModelContext(...)`.
+  //   3. Set SSE headers (`Content-Type`, `Cache-Control`, `Connection`, `X-Accel-Buffering`)
+  //      and call `res.flushHeaders?.()`.
+  //   4. Emit `writeSseEvent(res, "meta", { userMessage: serializeMessage(userMessage), contextMeta })`.
+  //   5. Setup `const abortController = new AbortController(); let clientDisconnected = false;`
+  //      Attach `const onClose = () => { if (!res.writableEnded) { clientDisconnected = true; abortController.abort(new Error("Client disconnected")); } };`
+  //      `res.on("close", onClose);`
+  //   6. Stream via `streamAssistantReply({ ..., signal: abortController.signal, onChunk: (delta) => { partialText += delta; writeSseEvent(res, "chunk", { delta }); } })`.
+  //   7. Handle completed, aborted (`clientDisconnected`), and failed branches cleanly,
+  //      removing `onClose` via `res.off("close", onClose)` and calling `if (!res.writableEnded) res.end()` in `finally`.
+  void Conversation;
+  void Message;
+  void serializeConversation;
+  void serializeMessage;
+  void serializeUser;
+  void env;
+  void streamAssistantReply;
+  void classifyGeminiError;
+  void normalizeUsageMetadata;
+  void recordTurnTokenUsage;
+  void buildModelContext;
+  void shouldRefreshSummary;
+  void summarizeMessages;
+  void writeSseEvent;
+  void userId;
+  void conversationId;
+  void prompt;
+  void req;
+  void res;
+  throw new Error(
+    "TODO: implement handleStreamingChatTurn({ userId, conversationId, prompt, req, res })"
+  );
+}
+
+/**
+ * POST /api/chat/stream
+ * Validates input as standard JSON before delegating to handleStreamingChatTurn()
+ * for Server-Sent Events streaming.
+ */
+router.post("/stream", async (req, res, next) => {
+  try {
+    const conversationId = req.body?.conversationId;
+    if (
+      typeof conversationId !== "string" ||
+      !mongoose.isObjectIdOrHexString(conversationId)
+    ) {
+      return res.status(400).json({ error: "Valid conversationId is required" });
+    }
+
+    const prompt =
+      typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+    if (!prompt) {
+      return res.status(400).json({ error: "Prompt is required" });
+    }
+    if (prompt.length > MAX_PROMPT_LENGTH) {
+      return res.status(400).json({
+        error: `Prompt must be ${MAX_PROMPT_LENGTH} characters or fewer`,
+      });
+    }
+
+    await handleStreamingChatTurn({
+      userId: req.userId,
+      conversationId,
+      prompt,
+      req,
+      res,
+    });
+  } catch (err) {
+    if (!res.headersSent) {
+      return next(err);
+    }
+
+    console.error("Unhandled error during SSE chat stream:", err);
+    if (!res.writableEnded && !res.destroyed) {
+      try {
+        writeSseEvent(res, "error", {
+          error: "Streaming response failed unexpectedly",
+          code: "STREAM_INTERNAL_ERROR",
+          retryable: true,
+        });
+      } catch {
+        // Ignore errors if writeSseEvent is still a stub or socket closed.
+      }
+      res.end();
+    }
   }
 });
 
