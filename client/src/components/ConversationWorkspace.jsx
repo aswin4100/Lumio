@@ -192,6 +192,15 @@ const styles = {
     fontSize: "11px",
     color: "#64748b",
   },
+  rateLimitBox: {
+    padding: "10px 12px",
+    borderRadius: "6px",
+    backgroundColor: "#fffbeb",
+    border: "1px solid #fde68a",
+    color: "#92400e",
+    fontSize: "13px",
+    maxWidth: "760px",
+  },
   muted: {
     color: "#64748b",
     fontSize: "14px",
@@ -219,6 +228,7 @@ export default function ConversationWorkspace() {
   const [sendingMessage, setSendingMessage] = useState(false);
   const [streamingState, setStreamingState] = useState(null);
   const [chatError, setChatError] = useState(null);
+  const [rateLimitSecondsLeft, setRateLimitSecondsLeft] = useState(0);
   const [contextMetaByConversation, setContextMetaByConversation] = useState(
     {}
   );
@@ -231,6 +241,14 @@ export default function ConversationWorkspace() {
       streamAbortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    if (rateLimitSecondsLeft <= 0) return undefined;
+    const timer = setInterval(() => {
+      setRateLimitSecondsLeft((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [rateLimitSecondsLeft]);
 
   const loadConversations = useCallback(async () => {
     setLoadingList(true);
@@ -514,6 +532,10 @@ export default function ConversationWorkspace() {
         return userMessagePersisted;
       }
 
+      if (err?.status === 429) {
+        setRateLimitSecondsLeft(err.retryAfterSeconds ?? 15);
+      }
+
       if (selectedIdRef.current === targetConversationId) {
         setChatError(err.message);
       }
@@ -704,6 +726,13 @@ export default function ConversationWorkspace() {
               </div>
             )}
 
+            {rateLimitSecondsLeft > 0 && (
+              <div role="status" style={styles.rateLimitBox}>
+                Rate limit reached. You can send another message in{" "}
+                <strong>{rateLimitSecondsLeft}s</strong>.
+              </div>
+            )}
+
             {chatError && (
               <div role="alert" style={styles.errorBox}>
                 {chatError}
@@ -769,7 +798,9 @@ export default function ConversationWorkspace() {
             <MessageComposer
               onSend={handleSendMessage}
               onStop={handleStopStreaming}
-              disabled={sendingMessage || loadingMessages}
+              disabled={
+                sendingMessage || loadingMessages || rateLimitSecondsLeft > 0
+              }
               streaming={sendingMessage}
             />
           </>

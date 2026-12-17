@@ -55,20 +55,45 @@ export function formatHistoryForGemini(history = []) {
     }));
 }
 
+const NETWORK_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+]);
+
+function resolveRequestContents({ prompt, history = [], contents }) {
+  if (Array.isArray(contents) && contents.length > 0) {
+    return contents;
+  }
+
+  if (typeof prompt !== "string" || prompt.trim().length === 0) {
+    throw new Error("Prompt must be a non-empty string");
+  }
+
+  const trimmedPrompt = prompt.trim();
+  const formatted = formatHistoryForGemini(history);
+  const last = formatted[formatted.length - 1];
+
+  if (last && last.role === "user") {
+    last.parts.push({ text: trimmedPrompt });
+  } else {
+    formatted.push({ role: "user", parts: [{ text: trimmedPrompt }] });
+  }
+
+  return formatted;
+}
+
+function createAbortError(message = "Request aborted", name = "AbortError") {
+  const err = new Error(message);
+  err.name = name;
+  return err;
+}
+
 /**
- * TODO (Phase 3 - Core Logic #1): Implement non-streaming Gemini reply generation.
- *
- * Purpose:
- *   Sends the conversation history + current user prompt to Gemini via the
- *   official `@google/genai` SDK (`ai.models.generateContent`) with a strict
- *   timeout enforced via `AbortController` / `config.abortSignal`, extracts
- *   the assistant's text reply cleanly, and returns `{ text, rawUsage }`
- *   (full token accounting is deferred to Phase 4).
- *
- * Docs:
- *   - SDK & generateContent: https://github.com/googleapis/js-genai
- *   - Models list: https://ai.google.dev/gemini-api/docs/models
- *   - Text generation & multi-turn contents: https://ai.google.dev/gemini-api/docs/text-generation
+ * Generates a non-streaming assistant reply via `@google/genai` with timeout
+ * enforcement via `AbortController`.
  *
  * @param {{
  *   prompt?: string,
@@ -77,34 +102,7 @@ export function formatHistoryForGemini(history = []) {
  *   systemInstruction?: string,
  *   timeoutMs?: number
  * }} params
- *   - `prompt`: Non-empty user prompt string (required when pre-built `contents` is not provided).
- *   - `history`: Optional chronological array of prior messages (used when `contents` is omitted).
- *   - `contents`: Optional pre-built, bounded Gemini `Content[]` array from `buildModelContext()` (Phase 5).
- *     When provided and non-empty, passed directly to `ai.models.generateContent`.
- *   - `systemInstruction`: Optional system instruction string passed in `config.systemInstruction`.
- *   - `timeoutMs`: Request timeout in milliseconds (defaults to `env.geminiTimeoutMs`).
  * @returns {Promise<{ text: string, rawUsage: object | null }>}
- *   Resolves to:
- *     - `text`: Trimmed non-empty assistant reply string extracted from `response.text`.
- *     - `rawUsage`: `response.usageMetadata ?? null` (raw SDK usage object for Phase 4).
- *   Throws:
- *     - `GeminiConfigError` if `GEMINI_API_KEY` is missing.
- *     - Timeout/abort error (`AbortError` / `TimeoutError`) if `timeoutMs` elapses.
- *     - `ApiError` or network error if the upstream Gemini call fails.
- *     - An Error if the model returns an empty/blank text response.
- *   Side effects: Makes one outbound HTTPS request to the Gemini API; must always
- *   clear any timeout timer in a `finally` block to avoid leaking timers.
- *
- * Test cases / assertions to write:
- *   1. Throws an Error when `prompt` is empty or not a string.
- *   2. Calls `ai.models.generateContent` with `model: env.geminiModel`, formatted
- *      multi-turn `contents` ending with `{ role: "user", parts: [{ text: prompt }] }`,
- *      optional `config.systemInstruction`, and `config.abortSignal`.
- *   3. Returns `{ text, rawUsage }` where `text` is trimmed `response.text` and
- *      `rawUsage` is `response.usageMetadata ?? null`.
- *   4. Throws an Error if the SDK resolves with empty/undefined `response.text`.
- *   5. Aborts the in-flight request when `timeoutMs` expires and clears the timer
- *      in `finally` on both success and failure.
  */
 export async function generateAssistantReply({
   prompt,
@@ -113,52 +111,55 @@ export async function generateAssistantReply({
   systemInstruction,
   timeoutMs = env.geminiTimeoutMs,
 }) {
-  // TODO: Replace this stub with your @google/genai implementation.
-  // Hint:
-  //   1. Determine request contents:
-  //      - If `Array.isArray(contents) && contents.length > 0`, use `contents` directly (Phase 5 bounded context).
-  //      - Otherwise validate `typeof prompt === "string" && prompt.trim().length > 0` and build
-  //        `[...formatHistoryForGemini(history), { role: "user", parts: [{ text: prompt.trim() }] }]`.
-  //   2. Get client via `const ai = getGeminiClient();`.
-  //   3. Create `const controller = new AbortController();` and a `setTimeout(() => controller.abort(new Error("Request timed out")), timeoutMs)`.
-  //   4. Inside try/finally (always `clearTimeout(timer)`):
-  //      const config = { abortSignal: controller.signal };
-  //      if (systemInstruction) config.systemInstruction = systemInstruction;
-  //      const response = await ai.models.generateContent({
-  //        model: env.geminiModel,
-  //        contents: requestContents,
-  //        config,
-  //      });
-  //   5. Extract `const text = typeof response.text === "string" ? response.text.trim() : "";`
-  //      If `!text`, throw a descriptive Error (e.g., empty model response).
-  //   6. Return `{ text, rawUsage: response.usageMetadata ?? null }`.
-  void getGeminiClient;
-  void formatHistoryForGemini;
-  void env;
-  void prompt;
-  void history;
-  void contents;
-  void systemInstruction;
-  void timeoutMs;
-  throw new Error(
-    "TODO: implement generateAssistantReply({ prompt, history, contents, systemInstruction, timeoutMs })"
-  );
+  const requestContents = resolveRequestContents({ prompt, history, contents });
+  const ai = getGeminiClient();
+
+  const effectiveTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : env.geminiTimeoutMs;
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(createAbortError("Gemini request timed out", "TimeoutError"));
+  }, effectiveTimeoutMs);
+
+  try {
+    const config = { abortSignal: controller.signal };
+    if (typeof systemInstruction === "string" && systemInstruction.trim()) {
+      config.systemInstruction = systemInstruction.trim();
+    }
+
+    const response = await ai.models.generateContent({
+      model: env.geminiModel,
+      contents: requestContents,
+      config,
+    });
+
+    const text = typeof response?.text === "string" ? response.text.trim() : "";
+    if (!text) {
+      throw new Error("Model returned an empty response");
+    }
+
+    return {
+      text,
+      rawUsage: response?.usageMetadata ?? null,
+    };
+  } catch (err) {
+    if (timedOut) {
+      throw createAbortError("Gemini request timed out", "TimeoutError");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
- * TODO (Phase 6 - Core Logic #1): Implement streaming Gemini reply generation.
- *
- * Purpose:
- *   Streams an assistant reply from `@google/genai`'s `ai.models.generateContentStream`
- *   while enforcing both an internal `timeoutMs` deadline and an optional external
- *   `signal` (e.g., client SSE disconnect). Emits each non-empty `chunk.text` delta
- *   via `onChunk(deltaText)`, accumulates `fullText`, captures the latest
- *   `chunk.usageMetadata` as `rawUsage`, and returns `{ text: fullText, rawUsage }`.
- *
- * Docs:
- *   - Streaming text generation: https://ai.google.dev/gemini-api/docs/text-generation#streaming
- *   - `@google/genai` JS SDK (`generateContentStream`, `config.abortSignal`, `chunk.usageMetadata`):
- *     https://github.com/googleapis/js-genai
+ * Streams an assistant reply via `@google/genai`'s `generateContentStream`
+ * while enforcing both `timeoutMs` and an optional external `AbortSignal`.
  *
  * @param {{
  *   prompt?: string,
@@ -169,41 +170,7 @@ export async function generateAssistantReply({
  *   signal?: AbortSignal,
  *   onChunk?: (deltaText: string) => void
  * }} params
- *   - `prompt`: Non-empty user prompt (required when pre-built `contents` is omitted).
- *   - `history`: Optional prior message history (used when `contents` is omitted).
- *   - `contents`: Optional pre-built bounded `Content[]` from `buildModelContext()`.
- *   - `systemInstruction`: Optional system instruction string for `config.systemInstruction`.
- *   - `timeoutMs`: Request timeout in milliseconds (defaults to `env.geminiTimeoutMs`).
- *   - `signal`: Optional external `AbortSignal` triggered when the SSE client disconnects.
- *   - `onChunk`: Optional callback invoked synchronously for each non-empty `chunk.text`.
  * @returns {Promise<{ text: string, rawUsage: object | null }>}
- *   Resolves to:
- *     - `text`: Full accumulated assistant reply string (trimmed or exact concatenation).
- *     - `rawUsage`: Latest `chunk.usageMetadata` seen on the stream (typically on the final chunk), or `null`.
- *   Throws:
- *     - `GeminiConfigError` if `GEMINI_API_KEY` is missing.
- *     - Abort error if `signal` aborts (client disconnected) or `timeoutMs` elapses.
- *       Tip: Distinguish client abort vs timeout (e.g., check `signal?.aborted` vs timeout reason
- *       or throw an Error with `name: "TimeoutError"` on timeout) so the route persists
- *       `status: "aborted"` on client disconnect and `status: "failed"` (`504`) on timeout.
- *     - `ApiError` or network error if the upstream Gemini call fails.
- *     - An Error if the completed stream yields zero non-whitespace text.
- *   Side effects:
- *     - Makes one outbound streaming HTTPS request to the Gemini API.
- *     - Invokes `onChunk(delta)` for each non-empty chunk.
- *     - Must ALWAYS clear the timeout timer and detach any `signal` abort listener in `finally`.
- *
- * Test cases / assertions to write:
- *   1. Calls `ai.models.generateContentStream` with `model: env.geminiModel`, resolved `contents`,
- *      optional `config.systemInstruction`, and `config.abortSignal`.
- *   2. Invokes `onChunk` once per non-empty `chunk.text` in order, skips empty/undefined `chunk.text`
- *      (e.g., metadata-only final chunk), and returns concatenated `{ text, rawUsage }`.
- *   3. Captures `rawUsage` from the final chunk's `usageMetadata` (returning `null` if never present).
- *   4. Aborts cleanly when the external `signal` fires (including if already aborted before start)
- *      and removes the abort event listener in `finally`.
- *   5. Aborts and throws a timeout error when `timeoutMs` expires, clearing the timer in `finally`
- *      on both success and failure.
- *   6. Throws an Error if the stream finishes with empty accumulated text.
  */
 export async function streamAssistantReply({
   prompt,
@@ -214,105 +181,184 @@ export async function streamAssistantReply({
   signal,
   onChunk,
 }) {
-  // TODO: Replace this stub with your @google/genai streaming implementation.
-  // Hint:
-  //   1. Build `requestContents` (same rule as `generateAssistantReply`).
-  //   2. Get client via `const ai = getGeminiClient();`.
-  //   3. Create an internal `controller = new AbortController()` linked to both:
-  //      - external `signal` (if already aborted, abort immediately; else add `{ once: true }` listener)
-  //      - `timer = setTimeout(() => controller.abort(timeoutErr), timeoutMs)`
-  //   4. Inside `try / finally` (clearTimeout + removeEventListener):
-  //      const stream = await ai.models.generateContentStream({
-  //        model: env.geminiModel,
-  //        contents: requestContents,
-  //        config: {
-  //          abortSignal: controller.signal,
-  //          ...(systemInstruction ? { systemInstruction } : {}),
-  //        },
-  //      });
-  //      let fullText = "";
-  //      let rawUsage = null;
-  //      for await (const chunk of stream) {
-  //        if (chunk.usageMetadata) rawUsage = chunk.usageMetadata;
-  //        if (typeof chunk.text === "string" && chunk.text.length > 0) {
-  //          fullText += chunk.text;
-  //          onChunk?.(chunk.text);
-  //        }
-  //      }
-  //      if (!fullText.trim()) throw new Error("Model returned an empty response");
-  //      return { text: fullText, rawUsage };
-  void getGeminiClient;
-  void formatHistoryForGemini;
-  void env;
-  void prompt;
-  void history;
-  void contents;
-  void systemInstruction;
-  void timeoutMs;
-  void signal;
-  void onChunk;
-  throw new Error(
-    "TODO: implement streamAssistantReply({ prompt, contents, systemInstruction, timeoutMs, signal, onChunk })"
-  );
+  const requestContents = resolveRequestContents({ prompt, history, contents });
+  const ai = getGeminiClient();
+
+  if (signal?.aborted) {
+    throw createAbortError("Stream aborted by client", "AbortError");
+  }
+
+  const effectiveTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : env.geminiTimeoutMs;
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let abortedByCaller = false;
+
+  const onExternalAbort = () => {
+    abortedByCaller = true;
+    controller.abort(createAbortError("Stream aborted by client", "AbortError"));
+  };
+
+  if (signal) {
+    signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(createAbortError("Gemini stream timed out", "TimeoutError"));
+  }, effectiveTimeoutMs);
+
+  try {
+    const config = { abortSignal: controller.signal };
+    if (typeof systemInstruction === "string" && systemInstruction.trim()) {
+      config.systemInstruction = systemInstruction.trim();
+    }
+
+    const stream = await ai.models.generateContentStream({
+      model: env.geminiModel,
+      contents: requestContents,
+      config,
+    });
+
+    let fullText = "";
+    let rawUsage = null;
+
+    for await (const chunk of stream) {
+      if (chunk?.usageMetadata) {
+        rawUsage = chunk.usageMetadata;
+      }
+      if (typeof chunk?.text === "string" && chunk.text.length > 0) {
+        fullText += chunk.text;
+        onChunk?.(chunk.text);
+      }
+    }
+
+    if (!fullText.trim()) {
+      throw new Error("Model returned an empty response");
+    }
+
+    return {
+      text: fullText,
+      rawUsage,
+    };
+  } catch (err) {
+    if (abortedByCaller || signal?.aborted) {
+      throw createAbortError("Stream aborted by client", "AbortError");
+    }
+    if (timedOut) {
+      throw createAbortError("Gemini stream timed out", "TimeoutError");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 }
 
 /**
- * TODO (Phase 3 - Core Logic #2): Implement safe Gemini error classification.
- *
- * Purpose:
- *   Converts any error thrown by `generateAssistantReply` (timeout/abort,
- *   `@google/genai` `ApiError`, missing config, network failure, or unexpected
- *   runtime error) into a safe, user-facing HTTP status and message object
- *   without ever leaking API keys, raw SDK payloads, or stack traces.
- *
- * Docs:
- *   - `@google/genai` ApiError (`error instanceof ApiError`, `error.status`):
- *     https://github.com/googleapis/js-genai
- *   - Gemini API troubleshooting / status codes:
- *     https://ai.google.dev/gemini-api/docs/troubleshooting
+ * Maps any error thrown during Gemini generation into a safe HTTP status code
+ * and user-facing message without exposing API keys, raw SDK text, or stack traces.
  *
  * @param {unknown} err
- *   Any error caught from `generateAssistantReply()`.
- * @returns {{
- *   status: number,
- *   code: string,
- *   message: string,
- *   retryable: boolean
- * }}
- *   Safe error descriptor:
- *     - Timeout / AbortError / TimeoutError -> `{ status: 504, code: "AI_TIMEOUT", message: "...", retryable: true }`
- *     - Upstream 429 / RESOURCE_EXHAUSTED -> `{ status: 429, code: "AI_RATE_LIMITED", message: "...", retryable: true }`
- *     - Missing key (`GeminiConfigError`) or upstream 401/403 -> `{ status: 500, code: "AI_CONFIG_ERROR", message: "...", retryable: false }`
- *     - Upstream 400 (bad request / safety / invalid key) or 404 (bad model ID) ->
- *         safe `400` or `502` with generic message (never leak raw key/config internals)
- *     - Upstream 5xx (500/502/503/504) or network fetch failure (`TypeError`/socket error) ->
- *         `{ status: 502 | 503, code: "AI_UPSTREAM_UNAVAILABLE", message: "...", retryable: true }`
- *     - Fallback unknown error -> `{ status: 500, code: "AI_GENERATION_FAILED", message: "...", retryable: false }`
- *   Side effects: None (pure function).
- *
- * Test cases / assertions to write:
- *   1. `AbortError` / `TimeoutError` -> `status: 504`, `retryable: true`.
- *   2. `ApiError` (or error with `status: 429`) -> `status: 429`, `retryable: true`.
- *   3. `GeminiConfigError` or `status: 401` / `403` -> `status: 500`, `retryable: false`,
- *      and `message` does NOT contain `GEMINI_API_KEY` or raw secret text.
- *   4. Upstream `status: 503` or network `TypeError("fetch failed")` -> `status: 502` or `503`, `retryable: true`.
- *   5. Arbitrary unexpected Error with sensitive text in `err.message` -> returns generic
- *      safe `message` without echoing `err.message` or `err.stack`.
+ * @returns {{ status: number, code: string, message: string, retryable: boolean }}
  */
 export function classifyGeminiError(err) {
-  // TODO: Replace this stub with your error classification logic.
-  // Hint: Check in order:
-  //   1. `err instanceof GeminiConfigError`
-  //   2. `err?.name === "AbortError" || err?.name === "TimeoutError"`
-  //   3. `const upstreamStatus = err instanceof ApiError ? err.status : err?.status;`
-  //      - 429 -> 429 (retryable: true)
-  //      - 401 / 403 -> 500 (config/auth error, retryable: false)
-  //      - 400 / 404 -> 400 or 502 depending on cause (never echo raw SDK details)
-  //      - 500..599 -> 503 or 502 (retryable: true)
-  //   4. Network / fetch errors (e.g., `err?.name === "TypeError"` or `err?.code` like ECONNRESET/ETIMEDOUT/ENOTFOUND) -> 502 (retryable: true)
-  //   5. Fallback -> 500 (retryable: false)
-  void ApiError;
-  void GeminiConfigError;
-  void err;
-  throw new Error("TODO: implement classifyGeminiError(err)");
+  if (err instanceof GeminiConfigError || err?.name === "GeminiConfigError") {
+    return {
+      status: 500,
+      code: "AI_CONFIG_ERROR",
+      message: "AI service is not configured. Please contact support.",
+      retryable: false,
+    };
+  }
+
+  if (
+    err?.name === "AbortError" ||
+    err?.name === "TimeoutError" ||
+    err?.code === "UND_ERR_HEADERS_TIMEOUT" ||
+    err?.code === "UND_ERR_BODY_TIMEOUT"
+  ) {
+    return {
+      status: 504,
+      code: "AI_TIMEOUT",
+      message: "The AI response timed out. Please try again.",
+      retryable: true,
+    };
+  }
+
+  const upstreamStatus =
+    err instanceof ApiError
+      ? err.status
+      : Number.isInteger(err?.status)
+        ? err.status
+        : null;
+
+  if (upstreamStatus === 429) {
+    return {
+      status: 429,
+      code: "AI_RATE_LIMITED",
+      message:
+        "The AI service is currently rate-limited. Please wait a moment and try again.",
+      retryable: true,
+    };
+  }
+
+  if (upstreamStatus === 401 || upstreamStatus === 403) {
+    return {
+      status: 500,
+      code: "AI_CONFIG_ERROR",
+      message: "AI service authentication failed. Please contact support.",
+      retryable: false,
+    };
+  }
+
+  if (upstreamStatus === 400) {
+    return {
+      status: 400,
+      code: "AI_BAD_REQUEST",
+      message: "Your request could not be processed by the AI service.",
+      retryable: false,
+    };
+  }
+
+  if (upstreamStatus === 404) {
+    return {
+      status: 502,
+      code: "AI_MODEL_UNAVAILABLE",
+      message: "The configured AI model is currently unavailable.",
+      retryable: false,
+    };
+  }
+
+  if (upstreamStatus !== null && upstreamStatus >= 500 && upstreamStatus <= 599) {
+    return {
+      status: 503,
+      code: "AI_UPSTREAM_UNAVAILABLE",
+      message:
+        "The AI service is temporarily unavailable. Please try again shortly.",
+      retryable: true,
+    };
+  }
+
+  const errorCode = err?.code || err?.cause?.code;
+  if (err?.name === "TypeError" || NETWORK_ERROR_CODES.has(errorCode)) {
+    return {
+      status: 502,
+      code: "AI_UPSTREAM_UNAVAILABLE",
+      message: "Unable to reach the AI service. Please try again shortly.",
+      retryable: true,
+    };
+  }
+
+  return {
+    status: 500,
+    code: "AI_GENERATION_FAILED",
+    message: "Failed to generate an AI response. Please try again.",
+    retryable: false,
+  };
 }

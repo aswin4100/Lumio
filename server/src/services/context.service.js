@@ -87,68 +87,43 @@ export async function summarizeMessages({
   return text;
 }
 
-/**
- * TODO (Phase 5 - Core Logic #1): Implement bounded recent-message selection.
- *
- * Purpose:
- *   Returns the most recent `maxMessages` valid, completed `"user"` / `"assistant"`
- *   messages in chronological (oldest-to-newest) order without mutating the input
- *   array. Safely handles `maxMessages <= 0`, non-array/empty inputs, and
- *   malformed or non-completed (`"failed"` / `"aborted"`) messages.
- *
- * @param {Array<{ role?: string, content?: string, status?: string }>} messages
- *   Chronological array of stored messages (oldest first).
- * @param {number} maxMessages
- *   Maximum number of recent messages to keep.
- * @returns {Array<{ role: "user" | "assistant", content: string, status?: string }>}
- *   A new array containing at most `maxMessages` valid recent messages in
- *   chronological order. Returns `[]` if `messages` is empty/invalid or
- *   `maxMessages <= 0` / non-finite.
- *   Side effects: None (must NOT mutate `messages`).
- *
- * Test cases / assertions to write:
- *   1. Returns `[]` when `messages` is `[]`, `null`, `undefined`, or `maxMessages <= 0`.
- *   2. Returns all valid messages unchanged in chronological order when `valid.length <= maxMessages`.
- *   3. When given 10 messages and `maxMessages = 4`, returns the last 4 in chronological order
- *      (messages[6..9]) and leaves the original array untouched.
- *   4. Filters out messages with `status: "failed"` or `"aborted"`, `role: "system"`,
- *      empty/whitespace-only `content`, or null entries BEFORE slicing so failed turns
- *      do not consume window slots.
- */
-export function selectRecentMessages(messages, maxMessages) {
-  // TODO: Replace this stub with your sliding-window selection logic.
-  // Hint:
-  //   1. If `!Array.isArray(messages)` or `!Number.isFinite(maxMessages)` or `maxMessages <= 0`, return `[]`.
-  //   2. Filter to valid messages (`role === "user" || role === "assistant"`, non-empty string `content`,
-  //      and `!msg.status || msg.status === "completed"`).
-  //   3. Return `valid.slice(-Math.floor(maxMessages))`.
-  void messages;
-  void maxMessages;
-  throw new Error("TODO: implement selectRecentMessages(messages, maxMessages)");
+function isEligibleContextMessage(msg) {
+  return (
+    Boolean(msg) &&
+    (msg.role === "user" || msg.role === "assistant") &&
+    typeof msg.content === "string" &&
+    msg.content.trim().length > 0 &&
+    (!msg.status || msg.status === "completed")
+  );
 }
 
 /**
- * TODO (Phase 5 - Core Logic #2): Implement bounded model context assembly.
+ * Returns the most recent `maxMessages` valid, completed `"user"` / `"assistant"`
+ * messages in chronological order without mutating the input array.
  *
- * Purpose:
- *   Builds the complete, bounded payload ready for `generateAssistantReply()` by:
- *     1. Combining an optional `baseSystemInstruction` with `conversation.summary`
- *        (when non-empty) into a single `systemInstruction` string for Gemini's
- *        `config.systemInstruction`.
- *     2. Filtering out any duplicate of the just-saved `currentPrompt` if it is
- *        already at the tail of `messages` (e.g., if `messages` was queried after
- *        persisting `userMessage`).
- *     3. Selecting the most recent `maxMessages` prior messages via
- *        `selectRecentMessages(...)`.
- *     4. Formatting selected history via `toGeminiContents(...)` and appending
- *        `currentPrompt` as the final `{ role: "user", parts: [{ text }] }` turn
- *        (merging cleanly if the last history entry also had `role: "user"`).
- *
- * Docs:
- *   - `@google/genai` multi-turn contents & systemInstruction:
- *     https://ai.google.dev/gemini-api/docs/text-generation
- *   - `@google/genai` token counting (optional reference):
- *     https://ai.google.dev/gemini-api/docs/tokens
+ * @param {Array<{ role?: string, content?: string, status?: string }>} messages
+ * @param {number} maxMessages
+ * @returns {Array<{ role: "user" | "assistant", content: string, status?: string }>}
+ */
+export function selectRecentMessages(messages, maxMessages) {
+  if (
+    !Array.isArray(messages) ||
+    typeof maxMessages !== "number" ||
+    !Number.isFinite(maxMessages) ||
+    maxMessages <= 0
+  ) {
+    return [];
+  }
+
+  const valid = messages.filter(isEligibleContextMessage);
+  const limit = Math.floor(maxMessages);
+  return valid.slice(-limit);
+}
+
+/**
+ * Combines base system instructions, optional `conversation.summary`, bounded
+ * recent history (deduplicating any trailing copy of `currentPrompt`), and the
+ * current prompt into a Gemini-ready payload.
  *
  * @param {{
  *   conversation?: { summary?: string } | null,
@@ -158,41 +133,6 @@ export function selectRecentMessages(messages, maxMessages) {
  *   currentUserMessageId?: string,
  *   baseSystemInstruction?: string
  * }} params
- *   - `conversation`: Owned Conversation document/object (reads `conversation.summary`).
- *   - `messages`: Chronological prior messages loaded from MongoDB.
- *   - `maxMessages`: Sliding window limit (defaults to `env.contextWindowMessages`).
- *   - `currentPrompt`: Trimmed non-empty user prompt for the current turn.
- *   - `currentUserMessageId`: Optional ID of the just-saved user message to deduplicate cleanly.
- *   - `baseSystemInstruction`: Optional base persona/instruction (defaults to `env.contextSystemPrompt`).
- * @returns {{
- *   systemInstruction: string,
- *   contents: Array<{ role: "user" | "model", parts: Array<{ text: string }> }>,
- *   includedMessageCount: number,
- *   totalCompletedCount: number,
- *   isWindowed: boolean,
- *   hasSummary: boolean
- * }}
- *   Structured model payload and lightweight metadata:
- *     - `systemInstruction`: Base instruction, plus rolling summary section when present.
- *     - `contents`: Valid alternating Gemini `Content[]` ending with the current user turn.
- *     - `includedMessageCount`: Number of prior history messages kept in the window.
- *     - `totalCompletedCount`: Total eligible prior completed messages before slicing.
- *     - `isWindowed`: `true` if `totalCompletedCount > includedMessageCount`.
- *     - `hasSummary`: `true` if `conversation?.summary?.trim()` is non-empty.
- *   Side effects: None (pure function).
- *
- * Test cases / assertions to write:
- *   1. Empty history + no summary -> `contents` has 1 `"user"` item with `currentPrompt`,
- *      `hasSummary: false`, `isWindowed: false`, `includedMessageCount: 0`.
- *   2. Existing `conversation.summary` -> `hasSummary: true` and `systemInstruction`
- *      includes both `baseSystemInstruction` and the trimmed summary text.
- *   3. Deduplication: when `messages` already ends with the just-saved user message
- *      (matching `currentUserMessageId` or identical trailing user prompt), `currentPrompt`
- *      is NOT sent twice in `contents`.
- *   4. Windowing: with 20 completed prior messages and `maxMessages = 12`,
- *      `includedMessageCount === 12`, `totalCompletedCount === 20`, `isWindowed === true`.
- *   5. Consecutive user turns (e.g., prior assistant reply failed) do not produce
- *      two adjacent `role: "user"` entries in `contents`.
  */
 export function buildModelContext({
   conversation,
@@ -202,39 +142,79 @@ export function buildModelContext({
   currentUserMessageId,
   baseSystemInstruction = env.contextSystemPrompt,
 }) {
-  // TODO: Replace this stub with your model context builder.
-  // Hint:
-  //   1. Validate `typeof currentPrompt === "string" && currentPrompt.trim().length > 0`.
-  //   2. Exclude the just-saved user message if `currentUserMessageId` matches an item's
-  //      `_id`/`id` (or if the final item is a `"user"` message with identical trimmed content).
-  //   3. Count eligible prior completed messages (`totalCompletedCount`), then slice with
-  //      `const recent = selectRecentMessages(priorMessages, maxMessages);`.
-  //   4. Convert `recent` using `const contents = toGeminiContents(recent);` and append
-  //      `currentPrompt.trim()` cleanly (coalescing into `parts` if the last item is `"user"`).
-  //   5. Assemble `systemInstruction` from `baseSystemInstruction` + trimmed `conversation?.summary`.
-  //   6. Return `{ systemInstruction, contents, includedMessageCount: recent.length, totalCompletedCount, isWindowed: totalCompletedCount > recent.length, hasSummary }`.
-  void env;
-  void toGeminiContents;
-  void selectRecentMessages;
-  void conversation;
-  void messages;
-  void maxMessages;
-  void currentPrompt;
-  void currentUserMessageId;
-  void baseSystemInstruction;
-  throw new Error(
-    "TODO: implement buildModelContext({ conversation, messages, maxMessages, currentPrompt })"
-  );
+  if (typeof currentPrompt !== "string" || currentPrompt.trim().length === 0) {
+    throw new Error("currentPrompt must be a non-empty string");
+  }
+
+  const trimmedPrompt = currentPrompt.trim();
+  const normalizedCurrentId =
+    currentUserMessageId !== undefined && currentUserMessageId !== null
+      ? String(currentUserMessageId)
+      : null;
+
+  const eligible = Array.isArray(messages)
+    ? messages.filter((msg) => {
+        if (!isEligibleContextMessage(msg)) return false;
+        if (normalizedCurrentId) {
+          const msgId = msg._id?.toString?.() ?? msg.id ?? null;
+          if (msgId && String(msgId) === normalizedCurrentId) {
+            return false;
+          }
+        }
+        return true;
+      })
+    : [];
+
+  // Deduplicate if the caller passed a history array that already ends with the
+  // just-saved current prompt without supplying `currentUserMessageId`.
+  if (
+    !normalizedCurrentId &&
+    eligible.length > 0 &&
+    eligible[eligible.length - 1].role === "user" &&
+    eligible[eligible.length - 1].content.trim() === trimmedPrompt
+  ) {
+    eligible.pop();
+  }
+
+  const totalCompletedCount = eligible.length;
+  const recent = selectRecentMessages(eligible, maxMessages);
+  const contents = toGeminiContents(recent);
+
+  const lastContent = contents[contents.length - 1];
+  if (lastContent && lastContent.role === "user") {
+    lastContent.parts.push({ text: trimmedPrompt });
+  } else {
+    contents.push({ role: "user", parts: [{ text: trimmedPrompt }] });
+  }
+
+  const base =
+    typeof baseSystemInstruction === "string" ? baseSystemInstruction.trim() : "";
+  const summaryText =
+    typeof conversation?.summary === "string" ? conversation.summary.trim() : "";
+  const hasSummary = summaryText.length > 0;
+
+  const systemInstruction = hasSummary
+    ? [
+        base,
+        `Conversation summary of earlier turns:\n${summaryText}`,
+      ]
+        .filter(Boolean)
+        .join("\n\n")
+    : base;
+
+  return {
+    systemInstruction,
+    contents,
+    includedMessageCount: recent.length,
+    totalCompletedCount,
+    isWindowed: totalCompletedCount > recent.length,
+    hasSummary,
+  };
 }
 
 /**
- * TODO (Phase 5 - Core Logic #3): Implement rolling-summary refresh decision predicate.
- *
- * Purpose:
- *   Deterministically decides whether enough older completed messages have fallen
- *   outside the active sliding window to warrant refreshing `conversation.summary`.
- *   Keeping this logic pure and threshold-driven allows pure sliding-window mode
- *   by default (`triggerThreshold = 0`) and predictable unit testing when enabled.
+ * Deterministically decides whether enough older completed messages have fallen
+ * outside the active sliding window to warrant updating `conversation.summary`.
  *
  * @param {{
  *   messageCount: number,
@@ -242,28 +222,7 @@ export function buildModelContext({
  *   maxMessages: number,
  *   triggerThreshold: number
  * }} params
- *   - `messageCount`: Total completed `"user"`/`"assistant"` messages in the conversation.
- *   - `summarizedCount`: Number of oldest completed messages already folded into
- *     `conversation.summary` (defaults to `0`).
- *   - `maxMessages`: Active sliding-window size (`env.contextWindowMessages`).
- *   - `triggerThreshold`: Configured trigger threshold (`env.contextSummaryTriggerMessages`).
- *     A value `<= 0` disables rolling summaries completely.
  * @returns {boolean}
- *   `true` if summarization is enabled (`triggerThreshold > 0`), `messageCount > maxMessages`,
- *   AND the unsummarized overflow (`overflowCount - summarizedCount`, where
- *   `overflowCount = messageCount - maxMessages`) meets or exceeds the refresh criteria;
- *   otherwise `false`.
- *   Side effects: None (pure function).
- *
- * Test cases / assertions to write:
- *   1. Returns `false` whenever `triggerThreshold <= 0` (even when `messageCount` is very large).
- *   2. Returns `false` when `messageCount <= maxMessages` (all messages already fit in the window).
- *   3. Returns `false` when `messageCount < triggerThreshold` (thread hasn't reached threshold yet).
- *   4. Returns `true` when `triggerThreshold > 0`, `messageCount >= triggerThreshold`,
- *      `messageCount > maxMessages`, and there are unsummarized overflow messages
- *      (`messageCount - maxMessages > summarizedCount`).
- *   5. Returns `false` when all overflow messages are already summarized
- *      (`summarizedCount >= messageCount - maxMessages`) or when inputs are negative/NaN.
  */
 export function shouldRefreshSummary({
   messageCount,
@@ -271,19 +230,25 @@ export function shouldRefreshSummary({
   maxMessages,
   triggerThreshold,
 }) {
-  // TODO: Replace this stub with your summary refresh predicate.
-  // Hint:
-  //   1. Guard numeric inputs (`Number.isFinite(...)`); if `triggerThreshold <= 0` or `maxMessages <= 0`, return `false`.
-  //   2. If `messageCount <= maxMessages` or `messageCount < triggerThreshold`, return `false`.
-  //   3. Compute `const overflowCount = messageCount - maxMessages;`
-  //      and `const unsummarizedOverflow = overflowCount - Math.max(0, summarizedCount);`
-  //   4. Return `unsummarizedOverflow > 0` (or `unsummarizedOverflow >= Math.max(1, triggerThreshold - maxMessages)`
-  //      if you prefer batching refreshes—document whichever threshold rule you assert in your tests!).
-  void messageCount;
-  void summarizedCount;
-  void maxMessages;
-  void triggerThreshold;
-  throw new Error(
-    "TODO: implement shouldRefreshSummary({ messageCount, summarizedCount, maxMessages, triggerThreshold })"
-  );
+  if (
+    !Number.isFinite(messageCount) ||
+    !Number.isFinite(summarizedCount) ||
+    !Number.isFinite(maxMessages) ||
+    !Number.isFinite(triggerThreshold)
+  ) {
+    return false;
+  }
+
+  if (triggerThreshold <= 0 || maxMessages <= 0 || messageCount <= 0) {
+    return false;
+  }
+
+  if (messageCount <= maxMessages || messageCount < triggerThreshold) {
+    return false;
+  }
+
+  const overflowCount = Math.floor(messageCount) - Math.floor(maxMessages);
+  const alreadySummarized = Math.max(0, Math.floor(summarizedCount));
+
+  return overflowCount > alreadySummarized;
 }

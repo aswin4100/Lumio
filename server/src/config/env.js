@@ -52,15 +52,43 @@ function parseSameSite(rawValue, fallback) {
   return normalized;
 }
 
+function parseClientOrigins(rawValue) {
+  const origins = rawValue
+    .split(",")
+    .map((entry) => entry.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+
+  if (origins.length === 0) {
+    throw new Error(
+      "CLIENT_ORIGIN must contain at least one explicit origin URL"
+    );
+  }
+
+  for (const origin of origins) {
+    if (origin === "*") {
+      throw new Error(
+        'CLIENT_ORIGIN cannot contain "*" when CORS credentials are enabled'
+      );
+    }
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error("Unsupported protocol");
+      }
+    } catch {
+      throw new Error(
+        `Invalid origin in CLIENT_ORIGIN: "${origin}" (expected http:// or https:// URL)`
+      );
+    }
+  }
+
+  return Object.freeze([...new Set(origins)]);
+}
+
 const nodeEnv = process.env.NODE_ENV?.trim() || "development";
 const isProduction = nodeEnv === "production";
-const clientOrigin = requireEnv("CLIENT_ORIGIN");
-
-if (clientOrigin === "*") {
-  throw new Error(
-    'CLIENT_ORIGIN cannot be "*" when CORS credentials are enabled'
-  );
-}
+const clientOrigins = parseClientOrigins(requireEnv("CLIENT_ORIGIN"));
+const clientOrigin = clientOrigins[0];
 
 const cookieSameSite = parseSameSite(
   process.env.COOKIE_SAME_SITE,
@@ -99,6 +127,51 @@ export const env = Object.freeze({
     "BCRYPT_SALT_ROUNDS"
   ),
   clientOrigin,
+  clientOrigins,
+  jsonBodyLimit: process.env.JSON_BODY_LIMIT?.trim() || "64kb",
+  trustProxyHops: parseNonNegativeInt(
+    process.env.TRUST_PROXY_HOPS,
+    isProduction ? 1 : 0,
+    "TRUST_PROXY_HOPS"
+  ),
+  rateLimit: Object.freeze({
+    general: Object.freeze({
+      windowMs: parsePositiveInt(
+        process.env.RATE_LIMIT_GENERAL_WINDOW_MS,
+        15 * 60 * 1000,
+        "RATE_LIMIT_GENERAL_WINDOW_MS"
+      ),
+      max: parsePositiveInt(
+        process.env.RATE_LIMIT_GENERAL_MAX,
+        300,
+        "RATE_LIMIT_GENERAL_MAX"
+      ),
+    }),
+    auth: Object.freeze({
+      windowMs: parsePositiveInt(
+        process.env.RATE_LIMIT_AUTH_WINDOW_MS,
+        15 * 60 * 1000,
+        "RATE_LIMIT_AUTH_WINDOW_MS"
+      ),
+      max: parsePositiveInt(
+        process.env.RATE_LIMIT_AUTH_MAX,
+        20,
+        "RATE_LIMIT_AUTH_MAX"
+      ),
+    }),
+    chat: Object.freeze({
+      windowMs: parsePositiveInt(
+        process.env.RATE_LIMIT_CHAT_WINDOW_MS,
+        60 * 1000,
+        "RATE_LIMIT_CHAT_WINDOW_MS"
+      ),
+      max: parsePositiveInt(
+        process.env.RATE_LIMIT_CHAT_MAX,
+        20,
+        "RATE_LIMIT_CHAT_MAX"
+      ),
+    }),
+  }),
   // Read lazily (validated in getGeminiClient()) so auth/conversation routes and
   // tests can run even before a Gemini API key is configured.
   geminiApiKey: process.env.GEMINI_API_KEY?.trim() || "",
@@ -150,4 +223,35 @@ export function getClearCookieOptions() {
     sameSite: env.cookieSameSite,
     path: "/",
   };
+}
+
+/**
+ * Checks whether an incoming `Origin` header is permitted by `allowedOrigins`.
+ * - Missing/empty `Origin` (non-browser, curl, same-origin) -> `true`
+ * - Exact normalized match in `allowedOrigins` -> `true`
+ * - `"null"`, `"*"`, prefix spoofs, or unlisted origins -> `false`
+ *
+ * @param {string | undefined | null} origin
+ * @param {readonly string[]} allowedOrigins
+ * @returns {boolean}
+ */
+export function isOriginAllowed(origin, allowedOrigins) {
+  if (origin === undefined || origin === null || origin === "") {
+    return true;
+  }
+
+  if (typeof origin !== "string" || !Array.isArray(allowedOrigins)) {
+    return false;
+  }
+
+  const normalized = origin.trim().replace(/\/+$/, "");
+  if (!normalized || normalized === "null" || normalized === "*") {
+    return false;
+  }
+
+  return allowedOrigins.some(
+    (allowed) =>
+      typeof allowed === "string" &&
+      allowed.trim().replace(/\/+$/, "") === normalized
+  );
 }

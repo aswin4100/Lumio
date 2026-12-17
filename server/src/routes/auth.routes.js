@@ -7,79 +7,42 @@ import {
   getClearCookieOptions,
 } from "../config/env.js";
 import { requireAuth, signAuthToken } from "../middleware/auth.js";
+import { validateAuthPayload } from "../utils/validation.js";
 
 const router = Router();
 
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const MIN_PASSWORD_LENGTH = 8;
-
 /**
- * TODO (Phase 1 - Core Logic #1): Implement password hashing with bcryptjs.
- *
- * Purpose:
- *   Asynchronously hashes a plaintext password using `bcryptjs` with the
- *   salt round count configured in `env.bcryptSaltRounds`.
- *
- * Docs:
- *   https://github.com/dcodeIO/bcrypt.js#usage---async
- *   Note: bcrypt silently truncates inputs longer than 72 UTF-8 bytes
- *   (bcryptjs v3 provides `bcrypt.truncates(password)` to detect this if desired).
+ * Asynchronously hashes a plaintext password using `bcryptjs` with the
+ * configured salt round count (`env.bcryptSaltRounds`).
  *
  * @param {string} plainPassword
- *   Raw user password to hash. Must be a non-empty string.
  * @returns {Promise<string>}
- *   Resolves to the salted bcrypt hash string (e.g., `$2b$12$...`).
- *   Rejects with an Error if `plainPassword` is not a non-empty string.
- *   Side effects: None.
- *
- * Test cases / assertions to write:
- *   1. Returns a string that does NOT equal `plainPassword` and starts with `$2a$` or `$2b$`.
- *   2. Hashing the same password twice produces two different hashes (unique random salts).
- *   3. Embedded cost factor matches `env.bcryptSaltRounds` (e.g., `$12$` for 12 rounds).
- *   4. Rejects when called with `""`, `null`, `undefined`, or a non-string value.
  */
 export async function hashPassword(plainPassword) {
-  // TODO: Replace this stub with your bcryptjs implementation.
-  // Hint: validate `typeof plainPassword === "string" && plainPassword.length > 0`,
-  // then `return bcrypt.hash(plainPassword, env.bcryptSaltRounds);`
-  void bcrypt;
-  void env;
-  void plainPassword;
-  throw new Error("TODO: implement hashPassword(plainPassword)");
+  if (typeof plainPassword !== "string" || plainPassword.length === 0) {
+    throw new Error("Password must be a non-empty string");
+  }
+  return bcrypt.hash(plainPassword, env.bcryptSaltRounds);
 }
 
 /**
- * TODO (Phase 1 - Core Logic #2): Implement password verification with bcryptjs.
- *
- * Purpose:
- *   Asynchronously compares a plaintext login password against a stored
- *   bcrypt hash in constant time.
- *
- * Docs:
- *   https://github.com/dcodeIO/bcrypt.js#usage---async
+ * Asynchronously compares a plaintext login password against a stored bcrypt
+ * hash in constant time. Returns `false` if either argument is missing/invalid.
  *
  * @param {string} plainPassword
- *   Candidate plaintext password submitted at login.
  * @param {string} passwordHash
- *   Stored bcrypt hash from `user.passwordHash`.
  * @returns {Promise<boolean>}
- *   Resolves to `true` if `plainPassword` matches `passwordHash`, `false` otherwise.
- *   Returns `false` (rather than throwing) if either input is missing or not a string.
- *   Side effects: None.
- *
- * Test cases / assertions to write:
- *   1. Returns `true` when given the original password and its `hashPassword()` output.
- *   2. Returns `false` when given a wrong password against a valid hash.
- *   3. Returns `false` when `plainPassword` or `passwordHash` is empty or non-string.
  */
 export async function verifyPassword(plainPassword, passwordHash) {
-  // TODO: Replace this stub with your bcryptjs implementation.
-  // Hint: if either argument is not a non-empty string, return false;
-  // otherwise `return bcrypt.compare(plainPassword, passwordHash);`
-  void bcrypt;
-  void plainPassword;
-  void passwordHash;
-  throw new Error("TODO: implement verifyPassword(plainPassword, passwordHash)");
+  if (
+    typeof plainPassword !== "string" ||
+    plainPassword.length === 0 ||
+    typeof passwordHash !== "string" ||
+    passwordHash.length === 0
+  ) {
+    return false;
+  }
+  return bcrypt.compare(plainPassword, passwordHash);
 }
 
 /**
@@ -88,30 +51,11 @@ export async function verifyPassword(plainPassword, passwordHash) {
  */
 router.post("/register", async (req, res, next) => {
   try {
-    const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
-    const email =
-      typeof req.body?.email === "string"
-        ? req.body.email.trim().toLowerCase()
-        : "";
-    const password =
-      typeof req.body?.password === "string" ? req.body.password : "";
-
-    if (!name) {
-      return res.status(400).json({ error: "Name is required" });
+    const validation = validateAuthPayload("register", req.body);
+    if (!validation.ok) {
+      return res.status(400).json({ error: validation.error });
     }
-    if (!EMAIL_REGEX.test(email)) {
-      return res.status(400).json({ error: "A valid email address is required" });
-    }
-    if (password.length < MIN_PASSWORD_LENGTH) {
-      return res.status(400).json({
-        error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters`,
-      });
-    }
-    if (Buffer.byteLength(password, "utf8") > 72) {
-      return res.status(400).json({
-        error: "Password must be 72 bytes or fewer",
-      });
-    }
+    const { name, email, password } = validation.value;
 
     const existingUser = await User.exists({ email });
     if (existingUser) {
@@ -143,16 +87,11 @@ router.post("/register", async (req, res, next) => {
  */
 router.post("/login", async (req, res, next) => {
   try {
-    const email =
-      typeof req.body?.email === "string"
-        ? req.body.email.trim().toLowerCase()
-        : "";
-    const password =
-      typeof req.body?.password === "string" ? req.body.password : "";
-
-    if (!email || !password) {
-      return res.status(400).json({ error: "Email and password are required" });
+    const validation = validateAuthPayload("login", req.body);
+    if (!validation.ok) {
+      return res.status(400).json({ error: validation.error });
     }
+    const { email, password } = validation.value;
 
     const user = await User.findOne({ email }).select("+passwordHash");
     if (!user) {

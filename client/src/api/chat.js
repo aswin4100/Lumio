@@ -2,6 +2,17 @@ const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL || "http://localhost:5000"
 ).replace(/\/+$/, "");
 
+function extractRetryAfterSeconds(response, data) {
+  if (Number.isFinite(data?.retryAfterSeconds) && data.retryAfterSeconds > 0) {
+    return Math.ceil(data.retryAfterSeconds);
+  }
+  const headerVal = Number.parseInt(
+    response.headers.get("Retry-After") || "",
+    10
+  );
+  return Number.isFinite(headerVal) && headerVal > 0 ? headerVal : null;
+}
+
 /**
  * Sends a single non-streaming chat prompt to POST /api/chat.
  * Uses credentials: "include" so the httpOnly auth cookie is sent.
@@ -24,12 +35,14 @@ export async function sendChatMessage({ conversationId, prompt }) {
   }
 
   if (!response.ok) {
+    const retryAfterSeconds = extractRetryAfterSeconds(response, data);
     const err = new Error(
       data?.error || `Request failed with status ${response.status}`
     );
     err.status = response.status;
     err.code = data?.code ?? null;
-    err.retryable = Boolean(data?.retryable);
+    err.retryable = Boolean(data?.retryable || response.status === 429);
+    err.retryAfterSeconds = retryAfterSeconds;
     err.userMessage = data?.userMessage ?? null;
     err.assistantMessage = data?.assistantMessage ?? null;
     err.conversation = data?.conversation ?? null;
@@ -111,12 +124,14 @@ export async function streamChatMessage({
     } catch {
       data = null;
     }
+    const retryAfterSeconds = extractRetryAfterSeconds(response, data);
     const err = new Error(
       data?.error || `Request failed with status ${response.status}`
     );
     err.status = response.status;
     err.code = data?.code ?? null;
-    err.retryable = Boolean(data?.retryable);
+    err.retryable = Boolean(data?.retryable || response.status === 429);
+    err.retryAfterSeconds = retryAfterSeconds;
     throw err;
   }
 

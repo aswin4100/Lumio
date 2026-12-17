@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { env } from "./env.js";
+import { logger } from "../utils/logger.js";
 
 /**
  * Connects to MongoDB Atlas using Mongoose.
@@ -9,8 +10,9 @@ import { env } from "./env.js";
  */
 export async function connectDB() {
   const connection = await mongoose.connect(env.mongodbUri);
-  console.log(
-    `MongoDB connected: ${connection.connection.host}/${connection.connection.name}`
-  );
+  logger.info("MongoDB connected", {
+    host: connection.connection.host,
+    database: connection.connection.name,
+  });
   return connection;
 }

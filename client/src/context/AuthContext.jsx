@@ -33,10 +33,26 @@ async function apiRequest(path, options = {}) {
   }
 
   if (!response.ok) {
-    const err = new Error(
-      data?.error || `Request failed with status ${response.status}`
+    const headerRetry = Number.parseInt(
+      response.headers.get("Retry-After") || "",
+      10
     );
+    const retryAfterSeconds = Number.isFinite(data?.retryAfterSeconds)
+      ? data.retryAfterSeconds
+      : Number.isFinite(headerRetry) && headerRetry > 0
+        ? headerRetry
+        : null;
+
+    let message =
+      data?.error || `Request failed with status ${response.status}`;
+    if (response.status === 429 && retryAfterSeconds) {
+      message = `${message} (try again in ~${retryAfterSeconds}s)`;
+    }
+
+    const err = new Error(message);
     err.status = response.status;
+    err.code = data?.code ?? null;
+    err.retryAfterSeconds = retryAfterSeconds;
     throw err;
   }
 
